@@ -46,7 +46,7 @@ services:
   asterisk:
     build: ./asterisk
     container_name: voip-lab-asterisk
-    # SIP on 127.0.0.1:5080 (only Kamailio), RTP 10000-10999 on all interfaces
+    # SIP on 5080 (only Kamailio is accepted), RTP 10000-10999 on all interfaces
     network_mode: host
     restart: unless-stopped
     environment:

@@ -24,7 +24,7 @@ RUN chown -R asterisk:asterisk /etc/asterisk \
  && chmod +x /usr/local/bin/check-config.sh \
  && check-config.sh
 
-# SIP on 127.0.0.1 only (Kamailio) and RTP
+# SIP (only Kamailio is accepted) and RTP
 EXPOSE 5080/udp 10000-10999/udp
 
 # -f: stay in foreground, -vvv: verbose output to docker logs

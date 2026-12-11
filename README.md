@@ -73,7 +73,7 @@ docker compose up -d
 
 ## Services on Asterisk (Phase 4)
 
-Asterisk runs behind Kamailio: phones never register to Asterisk, they only call numbers that Kamailio forwards to it (SIP on `127.0.0.1:5080`, which only accepts Kamailio).
+Asterisk runs behind Kamailio: phones never register to Asterisk, they only call numbers that Kamailio forwards to it (SIP on port `5080`, which only accepts requests from Kamailio at `127.0.0.1`).
 
 | Number | Service | How to test |
 |--------|---------|-------------|
@@ -118,13 +118,13 @@ This is still a **LAN lab**: run it only on a local network, never on a public I
 - Passwords are stored in plain text in the `subscriber` table (`calculate_ha1`), so any domain/IP works as realm. Fine for a lab, not for production.
 - No TLS: SIP signalling and digest challenges travel in clear text.
 - MySQL listens only on `127.0.0.1:3306` of the host. Because of host networking, port 3306 must be free on the host.
-- Asterisk SIP listens only on `127.0.0.1:5080` and only accepts Kamailio. Kamailio trusts anything coming from `127.0.0.1:5080`, so do not run a softphone on that port on the host (use `5070`, see Troubleshooting).
-- Host ports used: 5060 (Kamailio), 5080 (Asterisk, loopback), 3306 (MySQL, loopback), 10000-10999/udp (Asterisk RTP).
+- Asterisk SIP listens on `0.0.0.0:5080` (needed for RTP, see Troubleshooting) but only accepts Kamailio: the PJSIP `identify` matches `127.0.0.1`, anything else gets `401`. Kamailio trusts anything coming from `127.0.0.1:5080`, so do not run a softphone on that port on the host (use `5070`, see Troubleshooting).
+- Host ports used: 5060 (Kamailio), 5080 (Asterisk), 3306 (MySQL, loopback), 10000-10999/udp (Asterisk RTP).
 - Never commit `.env` (it is in `.gitignore`).
 
 ## Troubleshooting
 
-Real problems found while testing Phase 1 with Linphone on the same PC as Kamailio and an iPhone on the same WiFi.
+Real problems found while testing the lab with Linphone on the same PC as Kamailio and an iPhone on the same WiFi.
 
 1. **Registration fails (red icon) when the softphone runs on the same host.**
    Linphone also used port 5060, so Kamailio's `200 OK` went back to Kamailio itself and Linphone kept retransmitting `REGISTER`.
@@ -137,6 +137,10 @@ Real problems found while testing Phase 1 with Linphone on the same PC as Kamail
 3. **Kamailio fails to start with `tcp_init(): could not get TCP protocol number`.**
    The `debian:bookworm-slim` image lacks `/etc/protocols`, which Kamailio needs to resolve the TCP protocol number.
    **Fix:** install the `netbase` package in the image (already done in `kamailio/Dockerfile`).
+
+4. **No audio when calling Asterisk (e.g. `600` from the iPhone).**
+   `tcpdump` showed RTP from the phone arriving at the host (`192.168.100.151:10050`), but Asterisk sent no RTP at all. The PJSIP transport had `bind = 127.0.0.1:5080`, and Asterisk binds the RTP sockets to the transport's address, so RTP was bound to loopback and could not talk to the LAN.
+   **Fix:** `bind = 0.0.0.0:5080` in `asterisk/config/pjsip.conf` (already done). Only Kamailio is still accepted, because the `identify` section matches `127.0.0.1`.
 
 ## Repository layout
 
