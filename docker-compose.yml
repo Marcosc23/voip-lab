@@ -1,0 +1,7 @@
+services:
+  kamailio:
+    build: ./kamailio
+    container_name: voip-lab-kamailio
+    # Host networking avoids NAT issues with SIP in a local lab (Linux only)
+    network_mode: host
+    restart: unless-stopped
