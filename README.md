@@ -254,6 +254,10 @@ Real problems found while testing the lab with Linphone on the same PC as Kamail
    `tcpdump` showed RTP from the phone arriving at the host (`192.168.100.151:10050`), but Asterisk sent no RTP at all. The PJSIP transport had `bind = 127.0.0.1:5080`, and Asterisk binds the RTP sockets to the transport's address, so RTP was bound to loopback and could not talk to the LAN.
    **Fix:** `bind = 0.0.0.0:5080` in `asterisk/config/pjsip.conf` (already done). Only Kamailio is still accepted, because the `identify` section matches `127.0.0.1`.
 
+5. **`agent-server` build fails in the Whisper selftest: `TypeError: open() got an unexpected keyword argument 'metadata_errors'`** (in `faster_whisper/audio.py`, `decode_audio` → `av.open`).
+   faster-whisper 1.2.1 decodes audio files with PyAV, and the latest PyAV (`av` 19) that pip installs no longer accepts that argument.
+   **Fix:** the agent no longer lets Whisper decode files: `sox` converts the recording to 16 kHz mono and Whisper gets it as a numpy array, so PyAV is never used (already done in `agent/agent_server.py`, `load_audio_16k`). Tested with the real Whisper `small` model and PyAV 19.0.2.
+
 ## Repository layout
 
 ```

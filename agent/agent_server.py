@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import socketserver
+import subprocess
 import sys
 import tempfile
 import threading
@@ -77,11 +78,28 @@ def whisper_model():
 _whisper_lock = threading.Lock()
 
 
+def load_audio_16k(wav_path: Path):
+    """WAV -> float32 numpy array, 16 kHz mono, as Whisper expects.
+
+    Decoded with sox instead of faster-whisper's own decode_audio(), which uses
+    PyAV and breaks with new PyAV releases ("open() got an unexpected keyword
+    argument 'metadata_errors'"). Passing an array means PyAV is never used.
+    """
+    import numpy as np
+
+    raw = subprocess.run(
+        ["sox", str(wav_path), "-t", "raw", "-r", "16000", "-c", "1", "-b", "16",
+         "-e", "signed-integer", "-L", "-"],
+        check=True, capture_output=True).stdout
+    return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+
+
 def transcribe(wav_path: Path) -> str:
     """Spanish STT on CPU. Greedy decoding + VAD: fast and drops pure noise."""
+    audio = load_audio_16k(wav_path)
     with _whisper_lock:
         segments, _ = whisper_model().transcribe(
-            str(wav_path), language="es", beam_size=1, vad_filter=True,
+            audio, language="es", beam_size=1, vad_filter=True,
             condition_on_previous_text=False)
         return " ".join(s.text.strip() for s in segments).strip()
 
