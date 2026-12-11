@@ -19,7 +19,7 @@ I work with carrier-grade VoIP platforms in production (Kamailio, Asterisk, Ivoz
 - [x] **Phase 1** — Kamailio as SIP registrar + proxy in Docker (two softphones can register and call each other)
 - [x] **Phase 2** — Digest authentication with users in a database (MySQL)
 - [ ] **Phase 3** — rtpengine for media relay and NAT traversal
-- [ ] **Phase 4** — Asterisk behind Kamailio (voicemail, IVR)
+- [x] **Phase 4** — Asterisk behind Kamailio (echo test, IVR, voicemail)
 - [ ] **Phase 5** — Python test suite (SIPp scenarios) running in GitHub Actions on every commit
 - [ ] **Phase 6** — Deployment to a cloud VM with Ansible / Terraform
 - [ ] **Phase 7** — Observability: Prometheus, Grafana and Homer
@@ -71,9 +71,35 @@ docker compose down -v
 docker compose up -d
 ```
 
+## Services on Asterisk (Phase 4)
+
+Asterisk runs behind Kamailio: phones never register to Asterisk, they only call numbers that Kamailio forwards to it (SIP on `127.0.0.1:5080`, which only accepts Kamailio).
+
+| Number | Service | How to test |
+|--------|---------|-------------|
+| `600`  | Echo test | Call `600`: after the intro you hear your own voice. Press `#` to finish. |
+| `700`  | IVR menu | Call `700`: "Hello. Press 1 for echo, press 2 for time." `1` → echo test, `2` → current time (timezone `TZ` in `.env`). No key in 7 s → goodbye. |
+| `*97`  | Your voicemail | Call `*97` from `1001` or `1002`: listen to and manage your messages. No PIN asked (Kamailio already authenticated you). |
+
+**Voicemail on missed calls:** a call to `1001` or `1002` goes to the callee's mailbox on Asterisk when:
+
+- the user is not registered,
+- the user does not answer within **20 seconds**,
+- the user is busy or declines the call (busy greeting).
+
+To test it: unregister 1002 (or let it ring 20 s), call it from 1001 and leave a message after the beep. Then call `*97` from 1002 to listen to it.
+
+Only authenticated local users can call `600`, `700` and `*97`. Requests coming from Asterisk (`127.0.0.1:5080`) are accepted by Kamailio without authentication.
+
+Asterisk can only answer on `127.0.0.1`, so its SDP says `c=IN IP4 127.0.0.1`. Kamailio replaces that address in Asterisk's replies with the host IP the phone used, so the phone sends its audio (RTP, UDP 10000-10999) straight to Asterisk. In Phase 3 rtpengine will take over media handling.
+
 Useful commands:
 
 ```bash
+# Asterisk console (dialplan, calls, voicemail)
+docker exec -it voip-lab-asterisk asterisk -rvvv
+docker exec voip-lab-asterisk asterisk -rx "voicemail show users"
+
 # Registered users (memory and database)
 docker exec voip-lab-kamailio kamcmd ul.dump
 docker exec -it voip-lab-mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE" -e "SELECT username, contact, expires FROM location"'
@@ -92,6 +118,8 @@ This is still a **LAN lab**: run it only on a local network, never on a public I
 - Passwords are stored in plain text in the `subscriber` table (`calculate_ha1`), so any domain/IP works as realm. Fine for a lab, not for production.
 - No TLS: SIP signalling and digest challenges travel in clear text.
 - MySQL listens only on `127.0.0.1:3306` of the host. Because of host networking, port 3306 must be free on the host.
+- Asterisk SIP listens only on `127.0.0.1:5080` and only accepts Kamailio. Kamailio trusts anything coming from `127.0.0.1:5080`, so do not run a softphone on that port on the host (use `5070`, see Troubleshooting).
+- Host ports used: 5060 (Kamailio), 5080 (Asterisk, loopback), 3306 (MySQL, loopback), 10000-10999/udp (Asterisk RTP).
 - Never commit `.env` (it is in `.gitignore`).
 
 ## Troubleshooting
@@ -114,11 +142,15 @@ Real problems found while testing Phase 1 with Linphone on the same PC as Kamail
 
 ```
 .
-├── .env.example              # Copy to .env: MySQL credentials and SIP test passwords
-├── docker-compose.yml        # MySQL 8 + Kamailio (host networking)
+├── .env.example              # Copy to .env: MySQL credentials, SIP test passwords, timezone
+├── docker-compose.yml        # MySQL 8 + Kamailio + Asterisk (host networking)
+├── asterisk/
+│   ├── Dockerfile            # Ubuntu 24.04 + Asterisk 20, config validated at build time
+│   ├── check-config.sh       # Build-time check: modules, endpoint, dialplan, mailboxes
+│   └── config/               # Minimal config: pjsip, extensions (600/700/*97), voicemail...
 ├── kamailio/
 │   ├── Dockerfile            # Debian + Kamailio + MySQL module, config validated at build time
-│   └── kamailio.cfg          # Routing: REQINIT, WITHINDLG, AUTH, REGISTRAR, LOCATION, RELAY
+│   └── kamailio.cfg          # Routing: AUTH, REGISTRAR, SERVICES, LOCATION, VOICEMAIL, MEDIA_FIX
 ├── mysql/init/
 │   ├── 01-kamailio-schema.sql  # Tables: version, subscriber, location
 │   └── 02-sip-users.sh         # Creates users 1001 and 1002 from .env

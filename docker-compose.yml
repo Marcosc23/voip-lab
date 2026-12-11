@@ -40,6 +40,21 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+      asterisk:
+        condition: service_started
+
+  asterisk:
+    build: ./asterisk
+    container_name: voip-lab-asterisk
+    # SIP on 127.0.0.1:5080 (only Kamailio), RTP 10000-10999 on all interfaces
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      # Used by the IVR to say the time
+      TZ: ${TZ:-UTC}
+    volumes:
+      - asterisk-voicemail:/var/spool/asterisk/voicemail
 
 volumes:
   mysql-data:
+  asterisk-voicemail:
