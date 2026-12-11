@@ -1,4 +1,4 @@
-# Voice agent v1: Piper TTS (local, no API keys) + call files for Asterisk
+# Voice agent: Piper TTS + Ollama client (local, no API keys) + call files for Asterisk
 FROM python:3.12-slim
 
 # sox: resample Piper's 22 kHz output to 8 kHz mono for Asterisk

@@ -124,7 +124,7 @@ The phone `1002` must be registered. It rings with caller ID **Agente de voz (50
 How it works:
 
 1. `agent/call_me.py` turns the text into speech with Piper and converts it with `sox` to WAV 8 kHz mono 16-bit (what Asterisk plays natively).
-2. It drops an Asterisk **call file** into the spool shared with Asterisk (`asterisk-spool` volume). The agent container has no network at all.
+2. It drops an Asterisk **call file** into the spool shared with Asterisk (`asterisk-spool` volume). No AMI, no credentials: the agent's only network is the private `llm` network to reach Ollama (v2).
 3. Asterisk calls `PJSIP/1002@kamailio`, i.e. it sends the INVITE to Kamailio (`127.0.0.1:5060`). Kamailio trusts Asterisk, looks up where `1002` is registered and delivers the call. It also puts the host IP in Asterisk's SDP, which says `127.0.0.1`.
 4. When you answer, the dialplan context `agent-call` plays the message and hangs up.
 5. Asterisk archives the call file with its result. The script waits for it and reports it:
@@ -137,6 +137,39 @@ How it works:
 
 Options, as environment variables with `-e` (e.g. `docker compose run --rm -e AGENT_RING_SECONDS=45 agent python call_me.py ...`): `AGENT_CALLER_ID` (default `"Agente de voz" <500>`), `AGENT_RING_SECONDS` (default `30`). Another Piper voice: build with `docker compose build --build-arg PIPER_VOICE=es_ES-sharvard-medium agent`. Check the image without calling anyone: `sudo docker compose run --rm agent python call_me.py --selftest`.
 
+## Voice agent v2
+
+The message is written by a **local LLM** (Ollama, CPU only) from an instruction. Still no paid APIs and no keys.
+
+```bash
+sudo docker compose run --rm agent python call_me.py 1002 --prompt "Recuérdale a Marcos que hoy le toca gimnasio, con tono motivador"
+```
+
+```
+[agent] Asking gemma3:4b to write the message (max 120 s)...
+[agent] Generated in 14 s:
+        ...the generated text is shown here...
+[agent] Synthesizing message with Piper (es_ES-davefx-medium)...
+[agent] Calling 1002 via Kamailio (rings up to 30 s)...
+```
+
+How it works: `call_me.py` sends the instruction to Ollama (`/api/chat`) with a system prompt that forces **Spanish, at most 3 short sentences, natural phone tone, plain text (no emojis, no markdown)**. The answer is cleaned up again as a safety net (emojis, markdown and extra sentences are removed), printed, and then Piper and the call work as in v1.
+
+**Model: `gemma3:4b`** (Google Gemma 3, 4B parameters, 4-bit). Among the small models it writes the most natural Spanish (Qwen 2.5 3B sometimes drifts into English or Chinese).
+
+| | `gemma3:4b` (default) | `qwen2.5:3b` (lighter alternative) |
+|---|---|---|
+| Disk (`ollama-models` volume) | ~3.3 GB | ~1.9 GB |
+| RAM while loaded | ~4-5 GB | ~3 GB |
+| Recommended laptop | 8 GB RAM minimum, 16 GB comfortable | 8 GB RAM |
+
+- **First use:** if the model is not in Ollama yet, the agent asks Ollama to download it and shows the progress (only once; it stays in the `ollama-models` volume).
+- **Speed (estimate):** on a laptop CPU a message takes roughly 10-30 s; the first request after a while also loads the model into RAM. The model stays loaded for 10 minutes after each use.
+- **Timeout:** if Ollama does not answer in `OLLAMA_TIMEOUT` seconds (default `120`) the agent stops with a clear error and calls nobody. Ollama not running → error too (`docker compose up -d ollama`).
+- **Another model:** set `OLLAMA_MODEL` in `.env` (e.g. `qwen2.5:3b`, `llama3.2:3b`).
+- **Try without calling:** add `--dry-run` to only generate the text and the audio.
+- **Ollama network:** published only on `127.0.0.1:11434` (host) and on the private `llm` network shared with the agent. Test it from the host: `curl http://127.0.0.1:11434/api/tags`.
+
 ## Security note
 
 This is still a **LAN lab**: run it only on a local network, never on a public IP.
@@ -145,7 +178,7 @@ This is still a **LAN lab**: run it only on a local network, never on a public I
 - No TLS: SIP signalling and digest challenges travel in clear text.
 - MySQL listens only on `127.0.0.1:3306` of the host. Because of host networking, port 3306 must be free on the host.
 - Asterisk SIP listens on `0.0.0.0:5080` (needed for RTP, see Troubleshooting) but only accepts Kamailio: the PJSIP `identify` matches `127.0.0.1`, anything else gets `401`. Kamailio trusts anything coming from `127.0.0.1:5080`, so do not run a softphone on that port on the host (use `5070`, see Troubleshooting).
-- Host ports used: 5060 (Kamailio), 5080 (Asterisk), 3306 (MySQL, loopback), 10000-10999/udp (Asterisk RTP).
+- Host ports used: 5060 (Kamailio), 5080 (Asterisk), 3306 (MySQL, loopback), 11434 (Ollama, loopback), 10000-10999/udp (Asterisk RTP).
 - Never commit `.env` (it is in `.gitignore`).
 
 ## Troubleshooting
@@ -173,10 +206,10 @@ Real problems found while testing the lab with Linphone on the same PC as Kamail
 ```
 .
 ├── .env.example              # Copy to .env: MySQL credentials, SIP test passwords, timezone
-├── docker-compose.yml        # MySQL 8 + Kamailio + Asterisk (host networking) + agent (on demand)
+├── docker-compose.yml        # MySQL 8 + Kamailio + Asterisk (host networking) + Ollama + agent (on demand)
 ├── agent/
 │   ├── Dockerfile            # Python + Piper TTS + Spanish voice, TTS checked at build time
-│   └── call_me.py            # Voice agent v1: call a user and say a message
+│   └── call_me.py            # Voice agent: call a user and say a message (v1) or an LLM-written one (v2)
 ├── asterisk/
 │   ├── Dockerfile            # Ubuntu 24.04 + Asterisk 20, config validated at build time
 │   ├── check-config.sh       # Build-time check: modules, endpoint, dialplan, mailboxes

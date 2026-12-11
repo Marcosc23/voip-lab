@@ -57,16 +57,39 @@ services:
       - asterisk-spool:/var/spool/asterisk
       - asterisk-voicemail:/var/spool/asterisk/voicemail
 
-  # Voice agent v1 (on demand, not started by "up"):
-  #   docker compose run --rm agent python call_me.py 1002 "Hola..."
+  # Local LLM for the voice agent v2 (CPU only, no API keys).
+  # Reachable only from the host (127.0.0.1:11434) and from the agent.
+  ollama:
+    image: ollama/ollama:latest
+    container_name: voip-lab-ollama
+    restart: unless-stopped
+    networks: [llm]
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama-models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  # Voice agent (on demand, not started by "up"):
+  #   docker compose run --rm agent python call_me.py 1002 "Hola..."                 (v1)
+  #   docker compose run --rm agent python call_me.py 1002 --prompt "Recuérdale..."   (v2)
   agent:
     build: ./agent
     profiles: ["agent"]
-    # Only talks to Asterisk through the shared spool: no network needed
-    network_mode: none
+    # Talks to Asterisk through the shared spool and to Ollama over "llm"
+    networks: [llm]
+    environment:
+      OLLAMA_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-gemma3:4b}
     depends_on:
       asterisk:
         condition: service_started
+      ollama:
+        condition: service_healthy
     volumes:
       - asterisk-spool:/var/spool/asterisk
 
@@ -74,3 +97,8 @@ volumes:
   mysql-data:
   asterisk-voicemail:
   asterisk-spool:
+  ollama-models:
+
+networks:
+  # Private bridge for agent <-> ollama (the other services use host networking)
+  llm:
