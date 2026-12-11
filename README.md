@@ -60,6 +60,22 @@ sudo sngrep port 5060
 
 Phase 1 has **no authentication**. Run it only on a local network, never on a public IP.
 
+## Troubleshooting
+
+Real problems found while testing Phase 1 with Linphone on the same PC as Kamailio and an iPhone on the same WiFi.
+
+1. **Registration fails (red icon) when the softphone runs on the same host.**
+   Linphone also used port 5060, so Kamailio's `200 OK` went back to Kamailio itself and Linphone kept retransmitting `REGISTER`.
+   **Fix:** set the softphone's local SIP port to `5070`.
+
+2. **One-way audio.**
+   The desktop softphone was registered with domain `127.0.0.1`, so its SDP advertised `127.0.0.1` and the iPhone sent RTP to itself.
+   **Fix:** register using the host's LAN IP (e.g. `192.168.x.x`). Proper NAT/media handling comes in Phase 3 with rtpengine.
+
+3. **Kamailio fails to start with `tcp_init(): could not get TCP protocol number`.**
+   The `debian:bookworm-slim` image lacks `/etc/protocols`, which Kamailio needs to resolve the TCP protocol number.
+   **Fix:** install the `netbase` package in the image (already done in `kamailio/Dockerfile`).
+
 ## Repository layout
 
 ```
