@@ -17,40 +17,69 @@ I work with carrier-grade VoIP platforms in production (Kamailio, Asterisk, Ivoz
 ## Roadmap
 
 - [x] **Phase 1** — Kamailio as SIP registrar + proxy in Docker (two softphones can register and call each other)
-- [ ] **Phase 2** — Digest authentication with users in a database (PostgreSQL/MySQL)
+- [x] **Phase 2** — Digest authentication with users in a database (MySQL)
 - [ ] **Phase 3** — rtpengine for media relay and NAT traversal
 - [ ] **Phase 4** — Asterisk behind Kamailio (voicemail, IVR)
 - [ ] **Phase 5** — Python test suite (SIPp scenarios) running in GitHub Actions on every commit
 - [ ] **Phase 6** — Deployment to a cloud VM with Ansible / Terraform
 - [ ] **Phase 7** — Observability: Prometheus, Grafana and Homer
 
-## Quick start (Phase 1)
+## Quick start
 
 Requirements: Linux with Docker and Docker Compose.
 
 ```bash
 git clone https://github.com/Marcosc23/voip-lab.git
 cd voip-lab
+cp .env.example .env     # then edit .env and set your own passwords
 docker compose up -d --build
 docker compose logs -f kamailio
 ```
 
+On the first start MySQL creates the Kamailio tables (`version`, `subscriber`, `location`) and the SIP users `1001` and `1002` with the passwords from `.env` (scripts in `mysql/init/`). Kamailio waits until MySQL is healthy before starting.
+
 Then configure two softphones (Linphone, Zoiper, MicroSIP...) on the same network:
 
-| Setting  | Phone A          | Phone B          |
-|----------|------------------|------------------|
-| User     | `1001`           | `1002`           |
-| Domain   | IP of the host   | IP of the host   |
-| Password | (none, Phase 1)  | (none, Phase 1)  |
-| Transport| UDP 5060         | UDP 5060         |
+| Setting  | Phone A                       | Phone B                       |
+|----------|-------------------------------|-------------------------------|
+| User     | `1001`                        | `1002`                        |
+| Domain   | LAN IP of the host            | LAN IP of the host            |
+| Password | `SIP_PASSWORD_1001` in `.env` | `SIP_PASSWORD_1002` in `.env` |
+| Transport| UDP 5060                      | UDP 5060                      |
 
 Call `1002` from `1001`. In the logs you will see the `REGISTER` and `INVITE` lines.
+
+### How authentication works (Phase 2)
+
+- `REGISTER` is challenged with `401` (`www_authorize`); a user can only register its own account.
+- Requests from local users (`INVITE`, `MESSAGE`...) are challenged with `407` (`proxy_authorize`); the authenticated user must match the `From` user.
+- Users are read from the `subscriber` table; registrations are written to the `location` table (they survive a Kamailio restart).
+- Kamailio is not an open relay: requests that neither come from nor go to a local user get `403 Not relaying`.
+
+### Changing SIP passwords
+
+The passwords in `.env` are only used the **first time** the database is created. To change a password (or add a user) on a running lab:
+
+```bash
+scripts/set-sip-password.sh 1001 'new-password'
+```
+
+Then update the password in the softphone. To start again from the values in `.env` instead, delete the database volume (this also deletes all registrations):
+
+```bash
+docker compose down -v
+docker compose up -d
+```
 
 Useful commands:
 
 ```bash
-# Registered users
+# Registered users (memory and database)
 docker exec voip-lab-kamailio kamcmd ul.dump
+docker exec -it voip-lab-mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE" -e "SELECT username, contact, expires FROM location"'
+
+# SIP users
+docker exec -it voip-lab-mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" "$MYSQL_DATABASE" -e "SELECT username FROM subscriber"'
 
 # Watch SIP traffic live (on the host)
 sudo sngrep port 5060
@@ -58,7 +87,12 @@ sudo sngrep port 5060
 
 ## Security note
 
-Phase 1 has **no authentication**. Run it only on a local network, never on a public IP.
+This is still a **LAN lab**: run it only on a local network, never on a public IP.
+
+- Passwords are stored in plain text in the `subscriber` table (`calculate_ha1`), so any domain/IP works as realm. Fine for a lab, not for production.
+- No TLS: SIP signalling and digest challenges travel in clear text.
+- MySQL listens only on `127.0.0.1:3306` of the host. Because of host networking, port 3306 must be free on the host.
+- Never commit `.env` (it is in `.gitignore`).
 
 ## Troubleshooting
 
@@ -80,10 +114,16 @@ Real problems found while testing Phase 1 with Linphone on the same PC as Kamail
 
 ```
 .
-├── docker-compose.yml
-└── kamailio/
-    ├── Dockerfile        # Debian + Kamailio, config validated at build time
-    └── kamailio.cfg      # Routing logic: REQINIT, WITHINDLG, REGISTRAR, LOCATION, RELAY
+├── .env.example              # Copy to .env: MySQL credentials and SIP test passwords
+├── docker-compose.yml        # MySQL 8 + Kamailio (host networking)
+├── kamailio/
+│   ├── Dockerfile            # Debian + Kamailio + MySQL module, config validated at build time
+│   └── kamailio.cfg          # Routing: REQINIT, WITHINDLG, AUTH, REGISTRAR, LOCATION, RELAY
+├── mysql/init/
+│   ├── 01-kamailio-schema.sql  # Tables: version, subscriber, location
+│   └── 02-sip-users.sh         # Creates users 1001 and 1002 from .env
+└── scripts/
+    └── set-sip-password.sh   # Change/add a SIP user's password on a running lab
 ```
 
 ## License

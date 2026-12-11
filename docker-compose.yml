@@ -1,7 +1,45 @@
 services:
+  mysql:
+    image: mysql:8.0
+    container_name: voip-lab-mysql
+    # Same host networking as Kamailio; MySQL only listens on localhost
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - --bind-address=127.0.0.1
+      - --mysqlx=OFF
+      # Kamailio's MySQL client library talks the classic auth protocol
+      - --default-authentication-plugin=mysql_native_password
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?set MYSQL_DATABASE in .env}
+      MYSQL_USER: ${MYSQL_USER:?set MYSQL_USER in .env}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env}
+      SIP_PASSWORD_1001: ${SIP_PASSWORD_1001:?set SIP_PASSWORD_1001 in .env}
+      SIP_PASSWORD_1002: ${SIP_PASSWORD_1002:?set SIP_PASSWORD_1002 in .env}
+    volumes:
+      - mysql-data:/var/lib/mysql
+      # Runs only when the data volume is empty (first start)
+      - ./mysql/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # TCP ping: fails while the init scripts run (temporary server has no networking)
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 30s
+
   kamailio:
     build: ./kamailio
     container_name: voip-lab-kamailio
     # Host networking avoids NAT issues with SIP in a local lab (Linux only)
     network_mode: host
     restart: unless-stopped
+    environment:
+      KAMAILIO_DBURL: mysql://${MYSQL_USER}:${MYSQL_PASSWORD}@127.0.0.1:3306/${MYSQL_DATABASE}
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+volumes:
+  mysql-data:
