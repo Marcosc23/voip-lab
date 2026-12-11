@@ -14,6 +14,7 @@ RUN mkdir /tmp/keep \
  && rm -rf /etc/asterisk/* \
  && mv /tmp/keep/* /etc/asterisk/ && rmdir /tmp/keep \
  && mkdir -p /var/run/asterisk /var/spool/asterisk/voicemail \
+      /var/spool/asterisk/outgoing /var/spool/asterisk/outgoing_done \
  && chown -R asterisk:asterisk /var/run/asterisk /var/spool/asterisk /var/lib/asterisk /var/log/asterisk
 COPY config/ /etc/asterisk/
 

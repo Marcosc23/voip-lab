@@ -111,6 +111,32 @@ docker exec -it voip-lab-mysql sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" "$MY
 sudo sngrep port 5060
 ```
 
+## Voice agent v1
+
+"It calls you and says a message." Fully local: [Piper](https://github.com/OHF-Voice/piper1-gpl) TTS with a Spanish (es_ES) voice, no paid APIs, no keys.
+
+```bash
+sudo docker compose run --rm agent python call_me.py 1002 "Hola Marcos, son las cinco y cuarto. Recuerda ir al gimnasio."
+```
+
+The phone `1002` must be registered. It rings with caller ID **Agente de voz (500)**; when you answer you hear the message and the call hangs up. The first run builds the agent image and downloads the Piper voice (`es_ES-davefx-medium`, about 60 MB, from Hugging Face).
+
+How it works:
+
+1. `agent/call_me.py` turns the text into speech with Piper and converts it with `sox` to WAV 8 kHz mono 16-bit (what Asterisk plays natively).
+2. It drops an Asterisk **call file** into the spool shared with Asterisk (`asterisk-spool` volume). The agent container has no network at all.
+3. Asterisk calls `PJSIP/1002@kamailio`, i.e. it sends the INVITE to Kamailio (`127.0.0.1:5060`). Kamailio trusts Asterisk, looks up where `1002` is registered and delivers the call. It also puts the host IP in Asterisk's SDP, which says `127.0.0.1`.
+4. When you answer, the dialplan context `agent-call` plays the message and hangs up.
+5. Asterisk archives the call file with its result. The script waits for it and reports it:
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | Answered: the message is being played |
+| `2` | Not answered: not registered, busy or no answer in 30 s (agent calls never go to voicemail) |
+| `1` | Error (e.g. no result from Asterisk) |
+
+Options, as environment variables with `-e` (e.g. `docker compose run --rm -e AGENT_RING_SECONDS=45 agent python call_me.py ...`): `AGENT_CALLER_ID` (default `"Agente de voz" <500>`), `AGENT_RING_SECONDS` (default `30`). Another Piper voice: build with `docker compose build --build-arg PIPER_VOICE=es_ES-sharvard-medium agent`. Check the image without calling anyone: `sudo docker compose run --rm agent python call_me.py --selftest`.
+
 ## Security note
 
 This is still a **LAN lab**: run it only on a local network, never on a public IP.
@@ -147,11 +173,14 @@ Real problems found while testing the lab with Linphone on the same PC as Kamail
 ```
 .
 ├── .env.example              # Copy to .env: MySQL credentials, SIP test passwords, timezone
-├── docker-compose.yml        # MySQL 8 + Kamailio + Asterisk (host networking)
+├── docker-compose.yml        # MySQL 8 + Kamailio + Asterisk (host networking) + agent (on demand)
+├── agent/
+│   ├── Dockerfile            # Python + Piper TTS + Spanish voice, TTS checked at build time
+│   └── call_me.py            # Voice agent v1: call a user and say a message
 ├── asterisk/
 │   ├── Dockerfile            # Ubuntu 24.04 + Asterisk 20, config validated at build time
 │   ├── check-config.sh       # Build-time check: modules, endpoint, dialplan, mailboxes
-│   └── config/               # Minimal config: pjsip, extensions (600/700/*97), voicemail...
+│   └── config/               # Minimal config: pjsip, extensions (600/700/*97, agent-call), voicemail...
 ├── kamailio/
 │   ├── Dockerfile            # Debian + Kamailio + MySQL module, config validated at build time
 │   └── kamailio.cfg          # Routing: AUTH, REGISTRAR, SERVICES, LOCATION, VOICEMAIL, MEDIA_FIX

@@ -53,8 +53,24 @@ services:
       # Used by the IVR to say the time
       TZ: ${TZ:-UTC}
     volumes:
+      # Spool shared with the voice agent (call files + generated messages)
+      - asterisk-spool:/var/spool/asterisk
       - asterisk-voicemail:/var/spool/asterisk/voicemail
+
+  # Voice agent v1 (on demand, not started by "up"):
+  #   docker compose run --rm agent python call_me.py 1002 "Hola..."
+  agent:
+    build: ./agent
+    profiles: ["agent"]
+    # Only talks to Asterisk through the shared spool: no network needed
+    network_mode: none
+    depends_on:
+      asterisk:
+        condition: service_started
+    volumes:
+      - asterisk-spool:/var/spool/asterisk
 
 volumes:
   mysql-data:
   asterisk-voicemail:
+  asterisk-spool:
