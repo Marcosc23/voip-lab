@@ -78,6 +78,7 @@ services:
   #   docker compose run --rm agent python call_me.py 1002 "Hola..."                 (v1)
   #   docker compose run --rm agent python call_me.py 1002 --prompt "Recuérdale..."   (v2)
   agent:
+    image: voip-lab-agent
     build: ./agent
     profiles: ["agent"]
     # Talks to Asterisk through the shared spool and to Ollama over "llm"
@@ -85,6 +86,30 @@ services:
     environment:
       OLLAMA_URL: http://ollama:11434
       OLLAMA_MODEL: ${OLLAMA_MODEL:-gemma3:4b}
+      TZ: ${TZ:-UTC}
+    depends_on:
+      asterisk:
+        condition: service_started
+      ollama:
+        condition: service_healthy
+    volumes:
+      - asterisk-spool:/var/spool/asterisk
+
+  # Voice agent v3: FastAGI server for extension 800 (conversation).
+  # Same image as "agent"; started by "docker compose up".
+  agent-server:
+    image: voip-lab-agent
+    build: ./agent
+    container_name: voip-lab-agent-server
+    command: ["python", "-u", "agent_server.py"]
+    # Asterisk (host network) connects to 127.0.0.1:4573; Ollama is on 127.0.0.1:11434
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      AGI_LISTEN: 127.0.0.1:4573
+      OLLAMA_URL: http://127.0.0.1:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-gemma3:4b}
+      TZ: ${TZ:-UTC}
     depends_on:
       asterisk:
         condition: service_started

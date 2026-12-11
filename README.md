@@ -79,6 +79,7 @@ Asterisk runs behind Kamailio: phones never register to Asterisk, they only call
 |--------|---------|-------------|
 | `600`  | Echo test | Call `600`: after the intro you hear your own voice. Press `#` to finish. |
 | `700`  | IVR menu | Call `700`: "Hello. Press 1 for echo, press 2 for time." `1` → echo test, `2` → current time (timezone `TZ` in `.env`). No key in 7 s → goodbye. |
+| `800`  | Voice agent (v3) | Call `800` and talk: a local AI answers, turn by turn. Say "adiós" to finish. See [Voice agent v3](#voice-agent-v3). |
 | `*97`  | Your voicemail | Call `*97` from `1001` or `1002`: listen to and manage your messages. No PIN asked (Kamailio already authenticated you). |
 
 **Voicemail on missed calls:** a call to `1001` or `1002` goes to the callee's mailbox on Asterisk when:
@@ -89,7 +90,7 @@ Asterisk runs behind Kamailio: phones never register to Asterisk, they only call
 
 To test it: unregister 1002 (or let it ring 20 s), call it from 1001 and leave a message after the beep. Then call `*97` from 1002 to listen to it.
 
-Only authenticated local users can call `600`, `700` and `*97`. Requests coming from Asterisk (`127.0.0.1:5080`) are accepted by Kamailio without authentication.
+Only authenticated local users can call `600`, `700`, `800` and `*97`. Requests coming from Asterisk (`127.0.0.1:5080`) are accepted by Kamailio without authentication.
 
 Asterisk can only answer on `127.0.0.1`, so its SDP says `c=IN IP4 127.0.0.1`. Kamailio replaces that address in Asterisk's replies with the host IP the phone used, so the phone sends its audio (RTP, UDP 10000-10999) straight to Asterisk. In Phase 3 rtpengine will take over media handling.
 
@@ -170,6 +171,58 @@ How it works: `call_me.py` sends the instruction to Ollama (`/api/chat`) with a 
 - **Try without calling:** add `--dry-run` to only generate the text and the audio.
 - **Ollama network:** published only on `127.0.0.1:11434` (host) and on the private `llm` network shared with the agent. Test it from the host: `curl http://127.0.0.1:11434/api/tags`.
 
+## Voice agent v3
+
+A **turn-based phone conversation**, all local and free: call `800` and talk to it.
+
+```
+you speak ──► Asterisk Record() ──► faster-whisper ──► Ollama ──► Piper ──► Asterisk Playback ──► you hear
+               (ends after 2 s        (speech to text,   (gemma3:4b,  (text to
+                of silence, max 15 s)  Whisper "small")    keeps the    speech)
+                                                           history)
+```
+
+- Extension `800` runs `AGI(agi://127.0.0.1:4573/conversation)`. The **`agent-server`** service (same image as the agent, started by `docker compose up`) is a FastAGI server in Python that drives the call.
+- Greeting → you talk → the agent answers → you talk... The call ends when you say **"adiós"** (or "hasta luego", "chao", "eso es todo"...), after **2 silent turns** in a row ("¿Sigues ahí?" after the first one) or when you hang up. Press `#` to end your turn without waiting for the silence.
+- The system prompt includes **today's date, weekday and time** (`TZ` in `.env`) and asks for very short, natural Spanish answers without emojis or markdown. The v2 `--prompt` mode uses the date and time too.
+- End of turn = **2 s of silence**: Asterisk's silence detection only accepts whole seconds, and 1 s cuts people off mid-sentence.
+- Speech to text: **faster-whisper `small`** (int8, CPU). It is clearly better than `base` in Spanish on 8 kHz phone audio, and the LLM dominates the latency anyway. For slower PCs: `docker compose build --build-arg WHISPER_MODEL=base agent-server`.
+
+### Usage
+
+```bash
+sudo docker compose up -d --build        # first build downloads Whisper (~500 MB) and Piper
+sudo docker compose logs -f agent-server # watch the conversation
+```
+
+Then call **`800`** from `1001` or `1002`. Every turn is logged (example; the times depend on your PC):
+
+```
+[call 1797004864.0 from 1001][turn 1] heard: "¿Qué día es hoy?" (record 4.0s, stt 1.4s)
+[call 1797004864.0 from 1001][turn 1] reply: "Hoy es viernes, once de diciembre." (llm 5.2s, tts 0.4s, 2.3s audio; silence->reply 7.0s)
+[call 1797004864.0 from 1001] caller said goodbye
+```
+
+Try the whole pipeline without a phone (Piper's voice plays the caller, converted to 8 kHz like a phone line):
+
+```bash
+sudo docker compose exec agent-server python agent_server.py --simulate "Hola, ¿qué día es hoy?" "Cuéntame un chiste corto" "Vale, adiós"
+```
+
+### Expected latency (laptop CPU, no GPU)
+
+From the moment you stop talking until you hear the answer:
+
+| Step | Time (estimate) |
+|------|-----------------|
+| Silence detection (end of turn) | 2 s (fixed) |
+| Whisper `small` (a 3-5 s phrase) | 1-3 s (`base`: 0.5-1 s) |
+| Ollama `gemma3:4b` (short answer, with history) | 3-10 s; +10-20 s on the first call while the model loads |
+| Piper | 0.3-1 s |
+| **Total** | **about 7-15 s** |
+
+These are estimates: the real numbers for your PC are in the logs (`stt`, `llm`, `tts`, `silence->reply`). RAM: Whisper `small` ~1 GB plus Ollama ~4-5 GB. To get faster: a lighter LLM (`OLLAMA_MODEL=qwen2.5:3b` in `.env`) or Whisper `base`.
+
 ## Security note
 
 This is still a **LAN lab**: run it only on a local network, never on a public IP.
@@ -178,7 +231,7 @@ This is still a **LAN lab**: run it only on a local network, never on a public I
 - No TLS: SIP signalling and digest challenges travel in clear text.
 - MySQL listens only on `127.0.0.1:3306` of the host. Because of host networking, port 3306 must be free on the host.
 - Asterisk SIP listens on `0.0.0.0:5080` (needed for RTP, see Troubleshooting) but only accepts Kamailio: the PJSIP `identify` matches `127.0.0.1`, anything else gets `401`. Kamailio trusts anything coming from `127.0.0.1:5080`, so do not run a softphone on that port on the host (use `5070`, see Troubleshooting).
-- Host ports used: 5060 (Kamailio), 5080 (Asterisk), 3306 (MySQL, loopback), 11434 (Ollama, loopback), 10000-10999/udp (Asterisk RTP).
+- Host ports used: 5060 (Kamailio), 5080 (Asterisk), 3306 (MySQL, loopback), 4573 (agent-server FastAGI, loopback), 11434 (Ollama, loopback), 10000-10999/udp (Asterisk RTP).
 - Never commit `.env` (it is in `.gitignore`).
 
 ## Troubleshooting
@@ -206,14 +259,16 @@ Real problems found while testing the lab with Linphone on the same PC as Kamail
 ```
 .
 ├── .env.example              # Copy to .env: MySQL credentials, SIP test passwords, timezone
-├── docker-compose.yml        # MySQL 8 + Kamailio + Asterisk (host networking) + Ollama + agent (on demand)
+├── docker-compose.yml        # MySQL 8 + Kamailio + Asterisk (host networking) + Ollama + agent-server + agent (on demand)
 ├── agent/
-│   ├── Dockerfile            # Python + Piper TTS + Spanish voice, TTS checked at build time
+│   ├── Dockerfile            # Python + Piper + faster-whisper + models, checked at build time
+│   ├── agentlib.py           # Shared: Ollama client, prompts with date/time, Piper, sox, spool
+│   ├── agent_server.py       # Voice agent v3: FastAGI conversation server (extension 800)
 │   └── call_me.py            # Voice agent: call a user and say a message (v1) or an LLM-written one (v2)
 ├── asterisk/
 │   ├── Dockerfile            # Ubuntu 24.04 + Asterisk 20, config validated at build time
 │   ├── check-config.sh       # Build-time check: modules, endpoint, dialplan, mailboxes
-│   └── config/               # Minimal config: pjsip, extensions (600/700/*97, agent-call), voicemail...
+│   └── config/               # Minimal config: pjsip, extensions (600/700/800/*97, agent-call), voicemail...
 ├── kamailio/
 │   ├── Dockerfile            # Debian + Kamailio + MySQL module, config validated at build time
 │   └── kamailio.cfg          # Routing: AUTH, REGISTRAR, SERVICES, LOCATION, VOICEMAIL, MEDIA_FIX

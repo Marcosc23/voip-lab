@@ -4,7 +4,8 @@
     python call_me.py 1002 "Hola Marcos, son las cinco y cuarto."     (v1)
     python call_me.py 1002 --prompt "Recuérdale a Marcos el gimnasio"  (v2)
 
-0. (v2, --prompt) A local LLM (Ollama) writes the message from an instruction.
+0. (v2, --prompt) A local LLM (Ollama) writes the message from an instruction;
+   the system prompt includes today's date, weekday and time (TZ).
 1. Piper TTS (local, no API keys) turns the text into speech.
 2. sox converts it to WAV 8 kHz mono 16-bit, which Asterisk plays natively.
 3. A call file is dropped into Asterisk's spool (shared Docker volume).
@@ -14,178 +15,40 @@
    script waits for and reports.
 """
 import argparse
-import json
 import os
 import re
-import socket
-import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 import uuid
-import wave
 from pathlib import Path
 
-SPOOL = Path(os.environ.get("ASTERISK_SPOOL", "/var/spool/asterisk"))
-OUTGOING = SPOOL / "outgoing"          # Asterisk picks up call files here
-DONE = SPOOL / "outgoing_done"         # ...and archives them here with "Status:"
-WORK = SPOOL / "agent"                 # our sounds and staging area
-VOICE_DIR = Path(os.environ.get("PIPER_DATA_DIR", "/opt/piper-voices"))
-VOICE = os.environ.get("PIPER_VOICE", "es_ES-davefx-medium")
+from agentlib import (DONE, OLLAMA_MODEL, OLLAMA_TIMEOUT, OUTGOING, VOICE, WORK, AgentError,
+                      chat, check_asterisk_wav, clean_for_speech, ensure_model, fail,
+                      give_to_asterisk, message_system_prompt, synthesize, to_asterisk_wav)
+
 CALLER_ID = os.environ.get("AGENT_CALLER_ID", '"Agente de voz" <500>')
 RING_SECONDS = int(os.environ.get("AGENT_RING_SECONDS", "30"))
 KEEP_SOUNDS_SECONDS = 24 * 3600        # old messages are deleted after a day
 
 NUMBER_RE = re.compile(r"^[0-9A-Za-z*#+]{1,32}$")
 
-# v2: local LLM with Ollama
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434").rstrip("/")
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "gemma3:4b")
-OLLAMA_TIMEOUT = int(os.environ.get("OLLAMA_TIMEOUT", "120"))  # seconds to write the message
-
-SYSTEM_PROMPT = """Eres un asistente que escribe mensajes que se leerán en voz alta en una llamada telefónica.
-Reglas obligatorias:
-- Responde siempre en español de España, aunque la instrucción esté en otro idioma.
-- Como máximo tres frases cortas, en total menos de 60 palabras.
-- Tono natural y cercano, como una persona que habla por teléfono.
-- Solo texto plano: sin emojis, sin markdown, sin listas, sin asteriscos, sin comillas y sin títulos.
-- Escribe números y horas como se dicen en voz alta, por ejemplo las cinco y cuarto en lugar de 17:15.
-- Devuelve solo el mensaje que se va a leer, sin explicaciones ni comentarios."""
-
-
-class AgentError(Exception):
-    """An error with a message meant for the user."""
-
-
-def ollama_request(path: str, payload: dict | None, timeout: float):
-    """POST (or GET if payload is None) to Ollama; returns the open response.
-    Timeouts are raised as TimeoutError so each caller can explain them."""
-    data = None if payload is None else json.dumps(payload).encode()
-    req = urllib.request.Request(f"{OLLAMA_URL}{path}", data=data,
-                                 headers={"Content-Type": "application/json"})
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="ignore")[:200]
-        raise AgentError(f"Ollama returned HTTP {e.code} for {path}: {detail}") from None
-    except (urllib.error.URLError, ConnectionError) as e:
-        if isinstance(getattr(e, "reason", None), (TimeoutError, socket.timeout)):
-            raise TimeoutError from None
-        raise AgentError(f"cannot reach Ollama at {OLLAMA_URL} ({getattr(e, 'reason', e)}). "
-                         "Is the 'ollama' service running? (docker compose up -d ollama)") from None
-
-
-def ensure_model() -> None:
-    """Download the model the first time (Ollama pulls it; can take minutes)."""
-    try:
-        with ollama_request("/api/tags", None, timeout=10) as resp:
-            names = {m.get("name", "") for m in json.load(resp).get("models", [])}
-    except (TimeoutError, socket.timeout):
-        raise AgentError(f"Ollama at {OLLAMA_URL} did not answer within 10 s") from None
-    wanted = OLLAMA_MODEL if ":" in OLLAMA_MODEL else f"{OLLAMA_MODEL}:latest"
-    if wanted in names or OLLAMA_MODEL in names:
-        return
-    print(f"[agent] First use: downloading model {OLLAMA_MODEL} into Ollama (only once)...")
-    last_pct = -10
-    try:
-        # Long download: no global timeout, but fail if Ollama is silent for 5 min
-        with ollama_request("/api/pull", {"model": OLLAMA_MODEL, "stream": True}, timeout=300) as resp:
-            for line in resp:
-                msg = json.loads(line or b"{}")
-                if "error" in msg:
-                    raise AgentError(f"Ollama could not download {OLLAMA_MODEL}: {msg['error']}")
-                total, done = msg.get("total"), msg.get("completed")
-                if total and done:
-                    pct = int(done * 100 / total)
-                    if pct >= last_pct + 10:
-                        print(f"[agent]   {msg.get('status', 'downloading')}: {pct}% of {total / 1e9:.1f} GB")
-                        last_pct = pct
-                if msg.get("status") == "success":
-                    print("[agent] Model downloaded.")
-                    return
-    except (TimeoutError, socket.timeout):
-        raise AgentError(f"download of {OLLAMA_MODEL} stalled for 5 minutes") from None
-    raise AgentError(f"download of {OLLAMA_MODEL} ended without success")
-
-
-def clean_for_speech(text: str, max_sentences: int = 3) -> str:
-    """Safety net for the TTS: plain text, no emojis/markdown, at most 3 sentences."""
-    text = re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]", "", text)  # emojis
-    text = re.sub(r"(?m)^\s*(?:[-*+•]|\d+[.)])\s+", "", text)                     # list markers
-    text = re.sub(r"[*_#`~>|\[\]]", "", text)                                       # markdown
-    text = text.replace('"', "").replace("“", "").replace("”", "").replace("«", "").replace("»", "")
-    text = re.sub(r"\s+", " ", text).strip()
-    sentences = re.split(r"(?<=[.!?…])\s+", text)
-    return " ".join(sentences[:max_sentences]).strip()
-
 
 def generate_message(instruction: str) -> str:
-    """Ask the local LLM to write the message for the call."""
+    """v2: ask the local LLM to write the message for the call."""
     ensure_model()
     print(f"[agent] Asking {OLLAMA_MODEL} to write the message (max {OLLAMA_TIMEOUT} s)...")
-    payload = {
-        "model": OLLAMA_MODEL,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": instruction},
-        ],
-        "stream": False,
-        "keep_alive": "10m",
-        "options": {"temperature": 0.7, "num_predict": 150, "num_ctx": 2048},
-    }
     started = time.time()
-    try:
-        with ollama_request("/api/chat", payload, timeout=OLLAMA_TIMEOUT) as resp:
-            answer = json.load(resp).get("message", {}).get("content", "")
-    except (TimeoutError, socket.timeout):
-        raise AgentError(f"Ollama did not answer within {OLLAMA_TIMEOUT} s. On CPU the first "
-                         "request also loads the model into RAM; try again or raise "
-                         "OLLAMA_TIMEOUT (e.g. -e OLLAMA_TIMEOUT=300).") from None
+    answer = chat([
+        {"role": "system", "content": message_system_prompt()},
+        {"role": "user", "content": instruction},
+    ])
     text = clean_for_speech(answer)
     if not text:
         raise AgentError(f"{OLLAMA_MODEL} returned an empty message")
     print(f"[agent] Generated in {time.time() - started:.0f} s:")
     print(f"        {text}")
     return text
-
-
-def synthesize(text: str, out_wav: Path) -> None:
-    """Text -> WAV with Piper (22.05 kHz for 'medium' voices)."""
-    from piper import PiperVoice
-
-    model = VOICE_DIR / f"{VOICE}.onnx"
-    if not model.exists():
-        sys.exit(f"Piper voice not found: {model}")
-    voice = PiperVoice.load(model)
-    with wave.open(str(out_wav), "wb") as wav_file:
-        voice.synthesize_wav(text, wav_file)
-
-
-def to_asterisk_wav(src: Path, dst: Path) -> None:
-    """Any WAV -> WAV 8 kHz, mono, 16-bit signed (Asterisk's native .wav)."""
-    subprocess.run(
-        ["sox", str(src), "-r", "8000", "-c", "1", "-b", "16", "-e", "signed-integer", str(dst),
-         # -3 dB of headroom: resampling Piper's near full-scale audio would clip
-         "gain", "-3"],
-        check=True,
-    )
-
-
-def check_asterisk_wav(path: Path) -> float:
-    """Return the duration in seconds; fail if the format is not 8 kHz mono 16-bit."""
-    with wave.open(str(path), "rb") as w:
-        if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (8000, 1, 2):
-            sys.exit(f"Unexpected WAV format in {path}")
-        return w.getnframes() / 8000
-
-
-def give_to_asterisk(path: Path) -> None:
-    """Make a file ours -> Asterisk's (same owner as the spool dir)."""
-    st = os.stat(OUTGOING)
-    os.chown(path, st.st_uid, st.st_gid)
-    os.chmod(path, 0o664 if path.is_file() else 0o775)
 
 
 def cleanup_old_sounds(sounds: Path) -> None:
@@ -267,33 +130,32 @@ def main() -> int:
 
     try:
         text = generate_message(source) if args.prompt else source
-    except AgentError as e:
-        print(f"[agent] ERROR: {e}", file=sys.stderr)
-        return 1
 
-    if args.dry_run:
+        if args.dry_run:
+            with tempfile.TemporaryDirectory() as tmp:
+                raw, out = Path(tmp, "raw.wav"), Path(tmp, "out.wav")
+                synthesize(text, raw)
+                to_asterisk_wav(raw, out)
+                print(f"[agent] Dry run: {check_asterisk_wav(out):.1f} s of audio, no call placed.")
+            return 0
+
+        sounds, staging = WORK / "sounds", WORK / "tmp"
+        for d in (WORK, sounds, staging):
+            d.mkdir(exist_ok=True)
+            give_to_asterisk(d)
+        cleanup_old_sounds(sounds)
+
+        call_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8]
+        sound = sounds / f"{call_id}.wav"
+        print(f"[agent] Synthesizing message with Piper ({VOICE})...")
         with tempfile.TemporaryDirectory() as tmp:
-            raw, out = Path(tmp, "raw.wav"), Path(tmp, "out.wav")
+            raw = Path(tmp, "raw.wav")
             synthesize(text, raw)
-            to_asterisk_wav(raw, out)
-            print(f"[agent] Dry run: {check_asterisk_wav(out):.1f} s of audio, no call placed.")
-        return 0
-
-    sounds, staging = WORK / "sounds", WORK / "tmp"
-    for d in (WORK, sounds, staging):
-        d.mkdir(exist_ok=True)
-        give_to_asterisk(d)
-    cleanup_old_sounds(sounds)
-
-    call_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8]
-    sound = sounds / f"{call_id}.wav"
-    print(f"[agent] Synthesizing message with Piper ({VOICE})...")
-    with tempfile.TemporaryDirectory() as tmp:
-        raw = Path(tmp, "raw.wav")
-        synthesize(text, raw)
-        to_asterisk_wav(raw, sound)
-    give_to_asterisk(sound)
-    print(f"[agent] Audio ready: {check_asterisk_wav(sound):.1f} s, 8 kHz mono")
+            to_asterisk_wav(raw, sound)
+        give_to_asterisk(sound)
+        print(f"[agent] Audio ready: {check_asterisk_wav(sound):.1f} s, 8 kHz mono")
+    except AgentError as e:
+        return fail(str(e))
 
     place_call(args.number, sound.with_suffix(""), call_id)
     print(f"[agent] Calling {args.number} via Kamailio (rings up to {RING_SECONDS} s)...")

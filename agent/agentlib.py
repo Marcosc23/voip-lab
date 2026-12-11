@@ -1,0 +1,218 @@
+"""Shared code of the voip-lab voice agent (call_me.py v1/v2, agent_server.py v3).
+
+Everything is local and free: Piper (TTS), Ollama (LLM), faster-whisper (STT).
+"""
+import datetime
+import functools
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+import wave
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+# --- Asterisk spool shared with the asterisk container -----------------------
+SPOOL = Path(os.environ.get("ASTERISK_SPOOL", "/var/spool/asterisk"))
+OUTGOING = SPOOL / "outgoing"          # Asterisk picks up call files here
+DONE = SPOOL / "outgoing_done"         # ...and archives them here with "Status:"
+WORK = SPOOL / "agent"                 # our sounds, recordings and staging area
+
+# --- Piper TTS ---------------------------------------------------------------
+VOICE_DIR = Path(os.environ.get("PIPER_DATA_DIR", "/opt/piper-voices"))
+VOICE = os.environ.get("PIPER_VOICE", "es_ES-davefx-medium")
+
+# --- Ollama LLM --------------------------------------------------------------
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434").rstrip("/")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "gemma3:4b")
+OLLAMA_TIMEOUT = int(os.environ.get("OLLAMA_TIMEOUT", "120"))  # seconds per answer
+
+DAYS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+MONTHS = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+          "septiembre", "octubre", "noviembre", "diciembre"]
+
+
+class AgentError(Exception):
+    """An error with a message meant for the user."""
+
+
+def log(msg: str) -> None:
+    """One write per line, so lines from concurrent calls do not mix."""
+    sys.stdout.write(msg + "\n")
+    sys.stdout.flush()
+
+
+# --- Date and time (TZ from .env) -------------------------------------------
+def now() -> datetime.datetime:
+    try:
+        return datetime.datetime.now(ZoneInfo(os.environ.get("TZ") or "UTC"))
+    except ZoneInfoNotFoundError:
+        return datetime.datetime.now(datetime.timezone.utc)
+
+
+def date_context() -> str:
+    """'Ahora es viernes, 11 de diciembre de 2026, 15:42 (Europe/Madrid).'"""
+    t = now()
+    return (f"Ahora es {DAYS[t.weekday()]}, {t.day} de {MONTHS[t.month - 1]} de {t.year}, "
+            f"y son las {t:%H:%M} (zona horaria {os.environ.get('TZ') or 'UTC'}).")
+
+
+COMMON_RULES = """- Responde siempre en español de España, aunque te hablen en otro idioma.
+- Tono natural y cercano, como una persona que habla por teléfono.
+- Solo texto plano: sin emojis, sin markdown, sin listas, sin asteriscos, sin comillas y sin títulos.
+- Escribe números y horas como se dicen en voz alta, por ejemplo las cinco y cuarto en lugar de 17:15.
+- Usa la fecha y la hora de arriba cuando importen: no digas que empieza la semana si no es lunes, ni buenos días si es de noche."""
+
+
+def message_system_prompt() -> str:
+    """v2: write one message to be read in a call."""
+    return f"""Eres un asistente que escribe mensajes que se leerán en voz alta en una llamada telefónica.
+{date_context()}
+Reglas obligatorias:
+{COMMON_RULES}
+- Como máximo tres frases cortas, en total menos de 60 palabras.
+- Devuelve solo el mensaje que se va a leer, sin explicaciones ni comentarios."""
+
+
+def conversation_system_prompt() -> str:
+    """v3: phone conversation, turn by turn."""
+    return f"""Eres un asistente de voz amable que habla con una persona por teléfono.
+{date_context()}
+Lo que dice la persona llega transcrito automáticamente y puede tener errores: si no tiene sentido, pide que lo repita.
+Reglas obligatorias:
+{COMMON_RULES}
+- Respuestas muy cortas: una o dos frases, como en una conversación real.
+- No digas que eres un modelo de lenguaje; eres el asistente de voz del laboratorio."""
+
+
+# --- Ollama ------------------------------------------------------------------
+def ollama_request(path: str, payload: dict | None, timeout: float):
+    """POST (or GET if payload is None) to Ollama; returns the open response.
+    Timeouts are raised as TimeoutError so each caller can explain them."""
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(f"{OLLAMA_URL}{path}", data=data,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="ignore")[:200]
+        raise AgentError(f"Ollama returned HTTP {e.code} for {path}: {detail}") from None
+    except (urllib.error.URLError, ConnectionError) as e:
+        if isinstance(getattr(e, "reason", None), (TimeoutError, socket.timeout)):
+            raise TimeoutError from None
+        raise AgentError(f"cannot reach Ollama at {OLLAMA_URL} ({getattr(e, 'reason', e)}). "
+                         "Is the 'ollama' service running? (docker compose up -d ollama)") from None
+
+
+def ensure_model() -> None:
+    """Download the model the first time (Ollama pulls it; can take minutes)."""
+    try:
+        with ollama_request("/api/tags", None, timeout=10) as resp:
+            names = {m.get("name", "") for m in json.load(resp).get("models", [])}
+    except (TimeoutError, socket.timeout):
+        raise AgentError(f"Ollama at {OLLAMA_URL} did not answer within 10 s") from None
+    wanted = OLLAMA_MODEL if ":" in OLLAMA_MODEL else f"{OLLAMA_MODEL}:latest"
+    if wanted in names or OLLAMA_MODEL in names:
+        return
+    log(f"[agent] First use: downloading model {OLLAMA_MODEL} into Ollama (only once)...")
+    last_pct = -10
+    try:
+        # Long download: no global timeout, but fail if Ollama is silent for 5 min
+        with ollama_request("/api/pull", {"model": OLLAMA_MODEL, "stream": True}, timeout=300) as resp:
+            for line in resp:
+                msg = json.loads(line or b"{}")
+                if "error" in msg:
+                    raise AgentError(f"Ollama could not download {OLLAMA_MODEL}: {msg['error']}")
+                total, done = msg.get("total"), msg.get("completed")
+                if total and done:
+                    pct = int(done * 100 / total)
+                    if pct >= last_pct + 10:
+                        log(f"[agent]   {msg.get('status', 'downloading')}: {pct}% of {total / 1e9:.1f} GB")
+                        last_pct = pct
+                if msg.get("status") == "success":
+                    log("[agent] Model downloaded.")
+                    return
+    except (TimeoutError, socket.timeout):
+        raise AgentError(f"download of {OLLAMA_MODEL} stalled for 5 minutes") from None
+    raise AgentError(f"download of {OLLAMA_MODEL} ended without success")
+
+
+def chat(messages: list[dict], timeout: int = OLLAMA_TIMEOUT, max_tokens: int = 150) -> str:
+    """One /api/chat request; returns the raw answer text."""
+    payload = {
+        "model": OLLAMA_MODEL,
+        "messages": messages,
+        "stream": False,
+        "keep_alive": "10m",
+        "options": {"temperature": 0.7, "num_predict": max_tokens, "num_ctx": 2048},
+    }
+    try:
+        with ollama_request("/api/chat", payload, timeout=timeout) as resp:
+            return json.load(resp).get("message", {}).get("content", "")
+    except (TimeoutError, socket.timeout):
+        raise AgentError(f"Ollama did not answer within {timeout} s. On CPU the first "
+                         "request also loads the model into RAM; try again or raise "
+                         "OLLAMA_TIMEOUT (e.g. -e OLLAMA_TIMEOUT=300).") from None
+
+
+def clean_for_speech(text: str, max_sentences: int = 3) -> str:
+    """Safety net for the TTS: plain text, no emojis/markdown, at most N sentences."""
+    text = re.sub(r"[\U0001F000-\U0001FAFF☀-➿️‍]", "", text)  # emojis
+    text = re.sub(r"(?m)^\s*(?:[-*+•]|\d+[.)])\s+", "", text)                     # list markers
+    text = re.sub(r"[*_#`~>|\[\]]", "", text)                                       # markdown
+    text = text.replace('"', "").replace("“", "").replace("”", "").replace("«", "").replace("»", "")
+    text = re.sub(r"\s+", " ", text).strip()
+    sentences = re.split(r"(?<=[.!?…])\s+", text)
+    return " ".join(sentences[:max_sentences]).strip()
+
+
+# --- Piper TTS + conversion for Asterisk ------------------------------------
+@functools.lru_cache(maxsize=1)
+def piper_voice():
+    """Load the voice once per process (about a second)."""
+    from piper import PiperVoice
+
+    model = VOICE_DIR / f"{VOICE}.onnx"
+    if not model.exists():
+        raise AgentError(f"Piper voice not found: {model}")
+    return PiperVoice.load(model)
+
+
+def synthesize(text: str, out_wav: Path) -> None:
+    """Text -> WAV with Piper (22.05 kHz for 'medium' voices)."""
+    with wave.open(str(out_wav), "wb") as wav_file:
+        piper_voice().synthesize_wav(text, wav_file)
+
+
+def to_asterisk_wav(src: Path, dst: Path) -> None:
+    """Any WAV -> WAV 8 kHz, mono, 16-bit signed (Asterisk's native .wav)."""
+    subprocess.run(
+        ["sox", str(src), "-r", "8000", "-c", "1", "-b", "16", "-e", "signed-integer", str(dst),
+         # -3 dB of headroom: resampling Piper's near full-scale audio would clip
+         "gain", "-3"],
+        check=True,
+    )
+
+
+def check_asterisk_wav(path: Path) -> float:
+    """Return the duration in seconds; fail if the format is not 8 kHz mono 16-bit."""
+    with wave.open(str(path), "rb") as w:
+        if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (8000, 1, 2):
+            raise AgentError(f"Unexpected WAV format in {path}")
+        return w.getnframes() / 8000
+
+
+def give_to_asterisk(path: Path) -> None:
+    """Make a file/dir ours -> Asterisk's (same owner as the spool dir)."""
+    st = os.stat(OUTGOING)
+    os.chown(path, st.st_uid, st.st_gid)
+    os.chmod(path, 0o664 if path.is_file() else 0o775)
+
+
+def fail(msg: str, code: int = 1) -> int:
+    print(f"[agent] ERROR: {msg}", file=sys.stderr, flush=True)
+    return code
