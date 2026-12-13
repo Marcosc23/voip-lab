@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """voip-lab voice agent v3: turn-based phone conversation over FastAGI.
 
-Asterisk extension 800 runs AGI(agi://127.0.0.1:4573/conversation). For each call:
+Asterisk extensions 800 (Spanish) and 801 (Romanian) run
+AGI(agi://127.0.0.1:4573/conversation,<es|ro>). For each call:
 
     greeting -> [ RECORD FILE (stops after 1 s of silence, max 15 s)
                   -> faster-whisper (STT, CPU)
@@ -43,7 +44,12 @@ from agentlib import (AGENT_NAME, OLLAMA_KEEP_ALIVE, OLLAMA_MODEL, WORK, AgentEr
                       to_asterisk_wav)
 
 AGI_LISTEN = os.environ.get("AGI_LISTEN", "127.0.0.1:4573")
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "").strip() or "base"   # tiny|base|small
+# Whisper model per language: tiny|base|small. Romanian needs 'small': 'base'
+# garbles it on 8 kHz phone audio.
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "").strip() or "base"
+WHISPER_MODEL_RO = os.environ.get("WHISPER_MODEL_RO", "").strip() or "small"
+WHISPER_MODELS = {"es": WHISPER_MODEL, "ro": WHISPER_MODEL_RO}
+LANGS = ("es", "ro")       # 800 = Spanish, 801 = Romanian (first AGI argument)
 WHISPER_DIR = os.environ.get("WHISPER_DIR", "/opt/whisper")
 WHISPER_THREADS = int(os.environ.get("WHISPER_THREADS", "0"))     # 0 = all cores
 LLM_TIMEOUT = int(os.environ.get("CONVERSATION_LLM_TIMEOUT", "60"))
@@ -61,29 +67,46 @@ MAX_TURNS = 20
 HISTORY_MESSAGES = 12      # user/assistant messages kept (plus the system prompt)
 SILENCE_RMS = 200          # below this RMS (16-bit) a recording counts as silence
 
-PROMPTS = {  # fixed phrases, rendered once at startup (no LLM latency)
-    "greeting": f"Hola, soy {AGENT_NAME}, el asistente de voz del laboratorio. ¿En qué te puedo ayudar?",
-    "still_there": "¿Sigues ahí? Te escucho.",
-    "goodbye": "Hasta luego, que vaya bien.",
-    "repeat": "Perdona, no te he entendido. ¿Me lo repites?",
-    "error": "Lo siento, ahora mismo no puedo responder. Inténtalo un poco más tarde. Hasta luego.",
+# Fixed phrases per language, rendered once at startup (no LLM latency)
+PROMPTS = {
+    "es": {
+        "greeting": f"Hola, soy {AGENT_NAME}, el asistente de voz del laboratorio. ¿En qué te puedo ayudar?",
+        "still_there": "¿Sigues ahí? Te escucho.",
+        "goodbye": "Hasta luego, que vaya bien.",
+        "repeat": "Perdona, no te he entendido. ¿Me lo repites?",
+        "error": "Lo siento, ahora mismo no puedo responder. Inténtalo un poco más tarde. Hasta luego.",
+    },
+    "ro": {
+        "greeting": f"Bună, sunt {AGENT_NAME}, asistentul vocal al laboratorului. Cu ce te pot ajuta?",
+        "still_there": "Mai ești acolo? Te ascult.",
+        "goodbye": "La revedere, numai bine.",
+        "repeat": "Scuze, nu te-am înțeles. Poți să repeți?",
+        "error": "Îmi pare rău, acum nu pot să răspund. Încearcă puțin mai târziu. La revedere.",
+    },
 }
 # Played while the LLM thinks, so the caller hears something right away.
-FILLERS = ["Mmm, déjame ver.", "Vale, un segundo.", "A ver...", "Mmm, vale."]
-GOODBYE_RE = re.compile(
-    r"\b(adios|hasta luego|hasta pronto|hasta manana|hasta otra|chao|chau|nos vemos|"
-    r"cuelga|puedes colgar|eso es todo|bye|buenas noches)\b")
+FILLERS = {
+    "es": ["Mmm, déjame ver.", "Vale, un segundo.", "A ver...", "Mmm, vale."],
+    "ro": ["Hmm, stai puțin.", "Bine, o secundă.", "Ia să vedem...", "Hmm, bine."],
+}
+# Matched on lowercase text without accents/diacritics
+GOODBYE_RE = {
+    "es": re.compile(r"\b(adios|hasta luego|hasta pronto|hasta manana|hasta otra|chao|chau|"
+                     r"nos vemos|cuelga|puedes colgar|eso es todo|bye|buenas noches)\b"),
+    "ro": re.compile(r"\b(la revedere|pa|pa pa|ciao|o zi buna|noapte buna|asta e tot|"
+                     r"asta a fost tot|poti sa inchizi|inchide|bye)\b"),
+}
 
 PROMPT_DIR = WORK / "prompts"
 CONV_DIR = WORK / "conv"
 
 
 # --- Speech to text ----------------------------------------------------------
-@functools.lru_cache(maxsize=1)
-def whisper_model():
+@functools.lru_cache(maxsize=2)
+def whisper_model(name: str = WHISPER_MODEL):
     from faster_whisper import WhisperModel
 
-    return WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8",
+    return WhisperModel(name, device="cpu", compute_type="int8",
                         cpu_threads=WHISPER_THREADS, download_root=WHISPER_DIR,
                         local_files_only=True)
 
@@ -107,12 +130,12 @@ def load_audio_16k(wav_path: Path):
     return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
 
 
-def transcribe(wav_path: Path) -> str:
+def transcribe(wav_path: Path, lang: str = "es") -> str:
     """Spanish STT on CPU. Greedy decoding + VAD: fast and drops pure noise."""
     audio = load_audio_16k(wav_path)
     with _whisper_lock:
-        segments, _ = whisper_model().transcribe(
-            audio, language="es", beam_size=1, vad_filter=True,
+        segments, _ = whisper_model(WHISPER_MODELS[lang]).transcribe(
+            audio, language=lang, beam_size=1, vad_filter=True,
             condition_on_previous_text=False)
         return " ".join(s.text.strip() for s in segments).strip()
 
@@ -130,17 +153,17 @@ def is_silent(wav_path: Path) -> bool:
     return rms < SILENCE_RMS
 
 
-def is_goodbye(text: str) -> bool:
+def is_goodbye(text: str, lang: str = "es") -> bool:
     plain = unicodedata.normalize("NFD", text.lower())
     plain = "".join(c for c in plain if unicodedata.category(c) != "Mn")  # no accents
-    return bool(GOODBYE_RE.search(plain))
+    return bool(GOODBYE_RE[lang].search(plain))
 
 
-def tts_to(text: str, dst: Path) -> None:
-    """Piper -> WAV 8 kHz mono, owned by Asterisk."""
+def tts_to(text: str, dst: Path, lang: str = "es") -> None:
+    """Piper (voice of the language) -> WAV 8 kHz mono, owned by Asterisk."""
     with tempfile.TemporaryDirectory() as tmp:
         raw = Path(tmp, "raw.wav")
-        agentlib.synthesize(text, raw)
+        agentlib.synthesize(text, raw, lang)
         to_asterisk_wav(raw, dst)
     give_to_asterisk(dst)
 
@@ -204,9 +227,9 @@ def llm_reply(messages: list[dict]) -> str:
 class ReplyWorker(threading.Thread):
     """Ollama answer + Piper rendering in the background; result in .answer/.error."""
 
-    def __init__(self, messages: list[dict], dst: Path):
+    def __init__(self, messages: list[dict], dst: Path, lang: str):
         super().__init__(daemon=True)
-        self.messages, self.dst = list(messages), dst
+        self.messages, self.dst, self.lang = list(messages), dst, lang
         self.answer, self.error = "", None
         self.t_llm = self.t_tts = 0.0
 
@@ -217,7 +240,7 @@ class ReplyWorker(threading.Thread):
             self.t_llm = time.time() - t
             if self.answer:
                 t = time.time()
-                tts_to(self.answer, self.dst)
+                tts_to(self.answer, self.dst, self.lang)
                 self.t_tts = time.time() - t
         except Exception as e:  # noqa: BLE001 - reported by the call thread
             self.error = e
@@ -226,29 +249,32 @@ class ReplyWorker(threading.Thread):
 _last_filler = threading.local()
 
 
-def pick_filler() -> Path:
+def pick_filler(lang: str) -> Path:
     """A random filler, not the same as the previous one in this call."""
-    choices = [i for i in range(len(FILLERS)) if i != getattr(_last_filler, "i", None)]
+    choices = [i for i in range(len(FILLERS[lang])) if i != getattr(_last_filler, "i", None)]
     _last_filler.i = random.choice(choices)
-    return PROMPT_DIR / f"filler-{_last_filler.i}.wav"
+    return PROMPT_DIR / lang / f"filler-{_last_filler.i}.wav"
 
 
 # --- One call ----------------------------------------------------------------
 def conversation(agi: AGI) -> None:
     caller = agi.env.get("agi_callerid", "?")
     uid = re.sub(r"[^0-9A-Za-z._-]", "_", agi.env.get("agi_uniqueid", str(time.time())))
-    tag = f"[call {uid} from {caller}]"
+    lang = agi.env.get("agi_arg_1", "es")
+    lang = lang if lang in LANGS else "es"
+    tag = f"[call {uid} from {caller}, {lang}]"
+    prompts = PROMPT_DIR / lang
     workdir = CONV_DIR / uid
     workdir.mkdir(parents=True, exist_ok=True)
     give_to_asterisk(workdir)
     log(f"{tag} started")
 
-    messages = [{"role": "system", "content": conversation_system_prompt()},
-                {"role": "assistant", "content": PROMPTS["greeting"]}]
+    messages = [{"role": "system", "content": conversation_system_prompt(lang)},
+                {"role": "assistant", "content": PROMPTS[lang]["greeting"]}]
     silent_turns, call_start, worker = 0, time.time(), None
     try:
         agi.cmd("ANSWER")
-        agi.play(PROMPT_DIR / "greeting.wav")
+        agi.play(prompts / "greeting.wav")
         for turn in range(1, MAX_TURNS + 1):
             t0 = time.time()
             rec = workdir / f"user-{turn}"
@@ -258,23 +284,23 @@ def conversation(agi: AGI) -> None:
             text, t_stt = "", 0.0
             if not is_silent(rec.with_suffix(".wav")):
                 t1 = time.time()
-                text = transcribe(rec.with_suffix(".wav"))
+                text = transcribe(rec.with_suffix(".wav"), lang)
                 t_stt = time.time() - t1
             if not text:
                 silent_turns += 1
                 log(f"{tag}[turn {turn}] silence ({silent_turns}/{MAX_SILENT_TURNS}) "
                     f"record {t_rec:.1f}s stt {t_stt:.1f}s")
                 if silent_turns >= MAX_SILENT_TURNS:
-                    agi.play(PROMPT_DIR / "goodbye.wav")
+                    agi.play(prompts / "goodbye.wav")
                     log(f"{tag} two silent turns: goodbye")
                     break
-                agi.play(PROMPT_DIR / "still_there.wav")
+                agi.play(prompts / "still_there.wav")
                 continue
             silent_turns = 0
             log(f"{tag}[turn {turn}] heard: \"{text}\" (record {t_rec:.1f}s, stt {t_stt:.1f}s)")
 
-            if is_goodbye(text):
-                agi.play(PROMPT_DIR / "goodbye.wav")
+            if is_goodbye(text, lang):
+                agi.play(prompts / "goodbye.wav")
                 log(f"{tag} caller said goodbye")
                 break
 
@@ -282,13 +308,13 @@ def conversation(agi: AGI) -> None:
             t2 = time.time()
             messages.append({"role": "user", "content": text})
             reply = workdir / f"agent-{turn}.wav"
-            worker = ReplyWorker(messages, reply)
+            worker = ReplyWorker(messages, reply, lang)
             worker.start()
             t_filler = 0.0
             worker.join(FILLER_DELAY_S)
             if worker.is_alive():
                 t = time.time()
-                agi.play(pick_filler())
+                agi.play(pick_filler(lang))
                 t_filler = time.time() - t
             t = time.time()
             worker.join()
@@ -298,7 +324,7 @@ def conversation(agi: AGI) -> None:
                 raise worker.error
             answer = worker.answer
             if not answer:
-                agi.play(PROMPT_DIR / "repeat.wav")
+                agi.play(prompts / "repeat.wav")
                 messages.pop()
                 log(f"{tag}[turn {turn}] empty LLM answer ({worker.t_llm:.1f}s): asked to repeat")
                 continue
@@ -310,7 +336,7 @@ def conversation(agi: AGI) -> None:
                 f"silence->filler {t_stt:.1f}s, silence->reply {t_stt + t_ready:.1f}s)")
             agi.play(reply)
         else:
-            agi.play(PROMPT_DIR / "goodbye.wav")
+            agi.play(prompts / "goodbye.wav")
             log(f"{tag} max turns reached: goodbye")
         agi.cmd("HANGUP")
     except Hangup:
@@ -318,7 +344,7 @@ def conversation(agi: AGI) -> None:
     except AgentError as e:
         log(f"{tag} ERROR: {e}")
         try:
-            agi.play(PROMPT_DIR / "error.wav")
+            agi.play(prompts / "error.wav")
             agi.cmd("HANGUP")
         except (Hangup, AgentError):
             pass
@@ -351,32 +377,39 @@ def render_prompts() -> None:
     CONV_DIR.mkdir(parents=True, exist_ok=True)
     for d in (WORK, PROMPT_DIR, CONV_DIR):
         give_to_asterisk(d)
-    for name, text in PROMPTS.items():
-        tts_to(text, PROMPT_DIR / f"{name}.wav")
-    for i, text in enumerate(FILLERS):
-        tts_to(text, PROMPT_DIR / f"filler-{i}.wav")
+    for lang in LANGS:
+        d = PROMPT_DIR / lang
+        d.mkdir(exist_ok=True)
+        give_to_asterisk(d)
+        for name, text in PROMPTS[lang].items():
+            tts_to(text, d / f"{name}.wav", lang)
+        for i, text in enumerate(FILLERS[lang]):
+            tts_to(text, d / f"filler-{i}.wav", lang)
 
 
 def warm_up() -> None:
     """Before the first call: load Whisper (+ its VAD), download the LLM if needed
     and load it into Ollama's RAM, where keep_alive keeps it. Without this the
     first turn of the first call pays ~10 s of model loading."""
-    t = time.time()
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            wav = Path(tmp, "warm.wav")
-            phone_audio("Hola.", wav)
-            transcribe(wav)
-        log(f"[agent-server] Whisper '{WHISPER_MODEL}' loaded and warmed up in {time.time() - t:.1f}s")
-    except Exception as e:  # noqa: BLE001
-        log(f"[agent-server] WARNING: Whisper '{WHISPER_MODEL}' failed to load ({e}). If you "
-            "changed WHISPER_MODEL, rebuild the image: docker compose build agent-server")
+    for lang in LANGS:
+        t = time.time()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                wav = Path(tmp, "warm.wav")
+                phone_audio(PROMPTS[lang]["still_there"], wav, lang)
+                transcribe(wav, lang)
+            log(f"[agent-server] Whisper '{WHISPER_MODELS[lang]}' ({lang}) loaded and warmed up "
+                f"in {time.time() - t:.1f}s")
+        except Exception as e:  # noqa: BLE001
+            log(f"[agent-server] WARNING: Whisper '{WHISPER_MODELS[lang]}' ({lang}) failed to load "
+                f"({e}). If you changed WHISPER_MODEL or WHISPER_MODEL_RO, rebuild the image: "
+                "docker compose build agent-server")
     try:
         ensure_model()
         t = time.time()
         # Same system prompt as a real call: Ollama also caches its tokens
-        agentlib.chat([{"role": "system", "content": conversation_system_prompt()},
-                       {"role": "assistant", "content": PROMPTS["greeting"]},
+        agentlib.chat([{"role": "system", "content": conversation_system_prompt("es")},
+                       {"role": "assistant", "content": PROMPTS["es"]["greeting"]},
                        {"role": "user", "content": "Hola"}],
                       timeout=max(LLM_TIMEOUT, 300), max_tokens=1)
         log(f"[agent-server] Ollama model {OLLAMA_MODEL} loaded in {time.time() - t:.1f}s "
@@ -390,62 +423,70 @@ def serve() -> int:
     t = time.time()
     render_prompts()
     log(f"[agent-server] {AGENT_NAME}: phrases rendered with Piper in {time.time() - t:.1f}s "
-        f"(Whisper {WHISPER_MODEL}, LLM {OLLAMA_MODEL}, end of turn after {RECORD_SILENCE_S}s of silence)")
+        f"(Whisper es={WHISPER_MODEL} ro={WHISPER_MODEL_RO}, LLM {OLLAMA_MODEL}, end of turn after {RECORD_SILENCE_S}s of silence)")
     server = Server((host, int(port)), Handler)
     threading.Thread(target=warm_up, daemon=True).start()
-    log(f"[agent-server] FastAGI listening on {AGI_LISTEN} (call extension 800)")
+    log(f"[agent-server] FastAGI listening on {AGI_LISTEN} (call 800 Spanish, 801 Romanian)")
     server.serve_forever()
     return 0
 
 
 # --- Offline tools -----------------------------------------------------------
-def phone_audio(text: str, dst: Path) -> None:
+def phone_audio(text: str, dst: Path, lang: str = "es") -> None:
     """Simulate the caller: Piper voice resampled to 8 kHz like a phone line."""
     with tempfile.TemporaryDirectory() as tmp:
         raw = Path(tmp, "raw.wav")
-        agentlib.synthesize(text, raw)
+        agentlib.synthesize(text, raw, lang)
         to_asterisk_wav(raw, dst)
 
 
+SELFTEST_PHRASES = {
+    "es": "Hola, quiero saber qué tiempo va a hacer mañana en Madrid.",
+    "ro": "Bună ziua, ce vreme va fi mâine la București?",
+}
+
+
 def selftest() -> int:
-    """Build-time check: Piper speech at 8 kHz is transcribed by Whisper."""
-    phrase = "Hola, quiero saber qué tiempo va a hacer mañana en Madrid."
-    with tempfile.TemporaryDirectory() as tmp:
-        wav = Path(tmp, "user.wav")
-        phone_audio(phrase, wav)
-        t = time.time()
-        heard = transcribe(wav)
+    """Build-time check: Piper speech at 8 kHz is understood by Whisper, per language."""
     words = lambda s: set(re.findall(r"\w+", s.lower()))
-    overlap = len(words(phrase) & words(heard)) / len(words(phrase))
-    print(f"selftest: Whisper '{WHISPER_MODEL}' heard \"{heard}\" in {time.time() - t:.1f}s "
-          f"({overlap:.0%} of the words)")
-    return 0 if overlap >= 0.6 else 1
+    ok = True
+    for lang in LANGS:
+        phrase = SELFTEST_PHRASES[lang]
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp, "user.wav")
+            phone_audio(phrase, wav, lang)
+            t = time.time()
+            heard = transcribe(wav, lang)
+        overlap = len(words(phrase) & words(heard)) / len(words(phrase))
+        print(f"selftest {lang}: Whisper '{WHISPER_MODELS[lang]}' heard \"{heard}\" in "
+              f"{time.time() - t:.1f}s ({overlap:.0%} of the words)")
+        ok = ok and overlap >= 0.6
+    return 0 if ok else 1
 
 
-def simulate(phrases: list[str]) -> int:
+def simulate(phrases: list[str], lang: str = "es") -> int:
     """Full turns without a phone: Piper(user) -> 8 kHz -> Whisper -> Ollama -> Piper."""
     try:
         ensure_model()
-        messages = [{"role": "system", "content": conversation_system_prompt()},
-                    {"role": "assistant", "content": PROMPTS["greeting"]}]
-        log(f"agent: {PROMPTS['greeting']}")
+        messages = [{"role": "system", "content": conversation_system_prompt(lang)},
+                    {"role": "assistant", "content": PROMPTS[lang]["greeting"]}]
+        log(f"agent: {PROMPTS[lang]['greeting']}")
         with tempfile.TemporaryDirectory() as tmp:
             for i, phrase in enumerate(phrases, 1):
                 wav = Path(tmp, f"user-{i}.wav")
-                phone_audio(phrase, wav)
-                t1 = time.time(); text = transcribe(wav); t_stt = time.time() - t1
+                phone_audio(phrase, wav, lang)
+                t1 = time.time(); text = transcribe(wav, lang); t_stt = time.time() - t1
                 log(f"[turn {i}] user said \"{phrase}\" -> Whisper heard \"{text}\" (stt {t_stt:.1f}s)")
-                if is_goodbye(text):
-                    log(f"agent: {PROMPTS['goodbye']}  (goodbye detected)")
+                if is_goodbye(text, lang):
+                    log(f"agent: {PROMPTS[lang]['goodbye']}  (goodbye detected)")
                     break
                 messages.append({"role": "user", "content": text})
                 t2 = time.time()
                 answer = llm_reply(messages)
                 t_llm = time.time() - t2
                 messages.append({"role": "assistant", "content": answer})
-                t3 = time.time(); reply = Path(tmp, f"agent-{i}.wav")
-                with tempfile.TemporaryDirectory() as t2dir:
-                    raw = Path(t2dir, "raw.wav"); agentlib.synthesize(answer, raw); to_asterisk_wav(raw, reply)
+                t3 = time.time()
+                phone_audio(answer, Path(tmp, f"agent-{i}.wav"), lang)
                 t_tts = time.time() - t3
                 log(f"agent: {answer}  (llm {t_llm:.1f}s, tts {t_tts:.1f}s; "
                     f"silence->reply {t_stt + t_llm + t_tts:.1f}s)")
@@ -459,11 +500,13 @@ def main() -> int:
     parser.add_argument("--selftest", action="store_true", help="check Piper + Whisper and exit")
     parser.add_argument("--simulate", nargs="+", metavar="PHRASE",
                         help="simulate a conversation with these caller phrases (no phone)")
+    parser.add_argument("--lang", choices=LANGS, default="es",
+                        help="language of --simulate: es (extension 800) or ro (801)")
     args = parser.parse_args()
     if args.selftest:
         return selftest()
     if args.simulate:
-        return simulate(args.simulate)
+        return simulate(args.simulate, args.lang)
     return serve()
 
 

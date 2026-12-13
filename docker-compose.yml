@@ -87,6 +87,7 @@ services:
       args:
         # Whisper model baked into the image: change it in .env, then rebuild
         WHISPER_MODEL: ${WHISPER_MODEL:-base}
+        WHISPER_MODEL_RO: ${WHISPER_MODEL_RO:-small}
     profiles: ["agent"]
     # Talks to Asterisk through the shared spool and to Ollama over "llm"
     networks: [llm]
@@ -103,7 +104,7 @@ services:
     volumes:
       - asterisk-spool:/var/spool/asterisk
 
-  # Voice agent v3: FastAGI server for extension 800 (conversation).
+  # Voice agent v3: FastAGI server for extensions 800 (Spanish) and 801 (Romanian).
   # Same image as "agent"; started by "docker compose up".
   agent-server:
     image: voip-lab-agent
@@ -119,6 +120,7 @@ services:
       OLLAMA_MODEL: ${OLLAMA_MODEL:-gemma3:4b}
       OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:--1}
       WHISPER_MODEL: ${WHISPER_MODEL:-base}
+      WHISPER_MODEL_RO: ${WHISPER_MODEL_RO:-small}
       AGENT_NAME: ${AGENT_NAME:-Nora}
       RECORD_SILENCE_SECONDS: ${RECORD_SILENCE_SECONDS:-1}
       TZ: ${TZ:-UTC}

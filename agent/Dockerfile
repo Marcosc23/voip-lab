@@ -11,20 +11,26 @@ RUN apt-get update \
 
 RUN pip install --no-cache-dir piper-tts==1.3.0 faster-whisper==1.2.1
 
-# Spanish (Spain) voice, downloaded at build time
+# Piper voices, downloaded at build time: Spanish (Spain) and Romanian (v3, 801)
 ARG PIPER_VOICE=es_ES-davefx-medium
+ARG PIPER_VOICE_RO=ro_RO-mihai-medium
 ENV PIPER_VOICE=${PIPER_VOICE} \
+    PIPER_VOICE_RO=${PIPER_VOICE_RO} \
     PIPER_DATA_DIR=/opt/piper-voices
-RUN python -m piper.download_voices --download-dir "$PIPER_DATA_DIR" "$PIPER_VOICE" \
- && test -f "$PIPER_DATA_DIR/$PIPER_VOICE.onnx"
+RUN python -m piper.download_voices --download-dir "$PIPER_DATA_DIR" "$PIPER_VOICE" "$PIPER_VOICE_RO" \
+ && test -f "$PIPER_DATA_DIR/$PIPER_VOICE.onnx" && test -f "$PIPER_DATA_DIR/$PIPER_VOICE_RO.onnx"
 
-# Whisper model for speech-to-text, downloaded at build time (CPU, int8)
+# Whisper models for speech-to-text, downloaded at build time (CPU, int8):
+# one for Spanish (800) and one for Romanian (801)
 ARG WHISPER_MODEL=base
+ARG WHISPER_MODEL_RO=small
 ENV WHISPER_MODEL=${WHISPER_MODEL} \
+    WHISPER_MODEL_RO=${WHISPER_MODEL_RO} \
     WHISPER_DIR=/opt/whisper \
     HF_HUB_OFFLINE=1
 RUN HF_HUB_OFFLINE=0 python -c "from faster_whisper import WhisperModel; \
-WhisperModel('$WHISPER_MODEL', device='cpu', compute_type='int8', download_root='$WHISPER_DIR')"
+[WhisperModel(m, device='cpu', compute_type='int8', download_root='$WHISPER_DIR') \
+ for m in {'$WHISPER_MODEL', '$WHISPER_MODEL_RO'}]"
 
 WORKDIR /app
 COPY agentlib.py call_me.py agent_server.py ./

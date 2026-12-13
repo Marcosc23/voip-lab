@@ -24,7 +24,9 @@ WORK = SPOOL / "agent"                 # our sounds, recordings and staging area
 
 # --- Piper TTS ---------------------------------------------------------------
 VOICE_DIR = Path(os.environ.get("PIPER_DATA_DIR", "/opt/piper-voices"))
-VOICE = os.environ.get("PIPER_VOICE", "es_ES-davefx-medium")
+VOICE = os.environ.get("PIPER_VOICE", "es_ES-davefx-medium")            # Spanish
+VOICE_RO = os.environ.get("PIPER_VOICE_RO", "ro_RO-mihai-medium")       # Romanian (v3, 801)
+VOICES = {"es": VOICE, "ro": VOICE_RO}
 
 # --- Ollama LLM --------------------------------------------------------------
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434").rstrip("/")
@@ -41,6 +43,9 @@ AGENT_NAME = os.environ.get("AGENT_NAME", "").strip() or "Nora"
 DAYS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
 MONTHS = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
           "septiembre", "octubre", "noviembre", "diciembre"]
+DAYS_RO = ["luni", "marți", "miercuri", "joi", "vineri", "sâmbătă", "duminică"]
+MONTHS_RO = ["ianuarie", "februarie", "martie", "aprilie", "mai", "iunie", "iulie", "august",
+             "septembrie", "octombrie", "noiembrie", "decembrie"]
 
 
 class AgentError(Exception):
@@ -61,11 +66,14 @@ def now() -> datetime.datetime:
         return datetime.datetime.now(datetime.timezone.utc)
 
 
-def date_context() -> str:
-    """'Ahora es viernes, 11 de diciembre de 2026, 15:42 (Europe/Madrid).'"""
-    t = now()
+def date_context(lang: str = "es") -> str:
+    """'Ahora es viernes, 11 de diciembre de 2026, y son las 15:42 (zona horaria Europe/Madrid).'"""
+    t, tz = now(), os.environ.get("TZ") or "UTC"
+    if lang == "ro":
+        return (f"Acum este {DAYS_RO[t.weekday()]}, {t.day} {MONTHS_RO[t.month - 1]} {t.year}, "
+                f"iar ora este {t:%H:%M} (fusul orar {tz}).")
     return (f"Ahora es {DAYS[t.weekday()]}, {t.day} de {MONTHS[t.month - 1]} de {t.year}, "
-            f"y son las {t:%H:%M} (zona horaria {os.environ.get('TZ') or 'UTC'}).")
+            f"y son las {t:%H:%M} (zona horaria {tz}).")
 
 
 COMMON_RULES = """- Responde siempre en español de España, aunque te hablen en otro idioma.
@@ -85,8 +93,22 @@ Reglas obligatorias:
 - Devuelve solo el mensaje que se va a leer, sin explicaciones ni comentarios."""
 
 
-def conversation_system_prompt() -> str:
-    """v3: phone conversation, turn by turn."""
+def conversation_system_prompt(lang: str = "es") -> str:
+    """v3: phone conversation, turn by turn, in Spanish (800) or Romanian (801).
+    Each language has its own prompt: a Spanish prompt makes the model drift into
+    Spanish even when asked to answer in Romanian."""
+    if lang == "ro":
+        return f"""Te numești {AGENT_NAME} și ești asistentul vocal al laboratorului; vorbești la telefon cu o persoană.
+Ce spune persoana ajunge transcris automat și poate conține greșeli: dacă nu are sens, cere-i să repete.
+Reguli obligatorii:
+- Răspunde mereu în limba română, cu diacritice, chiar dacă ți se vorbește în altă limbă.
+- Ton natural și apropiat, ca o persoană care vorbește la telefon.
+- Doar text simplu: fără emoji, fără markdown, fără liste, fără asteriscuri, fără ghilimele și fără titluri.
+- Scrie numerele și orele așa cum se spun cu voce tare, de exemplu cinci și un sfert în loc de 17:15.
+- Folosește data și ora curentă (ți le dau aici) când contează: nu spune bună dimineața dacă e seară.
+- Răspunsuri foarte scurte: una sau două propoziții, ca într-o conversație reală.
+- Dacă te întreabă cine ești, spune că ești {AGENT_NAME}, asistentul vocal al laboratorului; nu spune că ești un model de limbaj.
+{date_context("ro")}"""
     # The date goes last: the rest of the prompt never changes, so Ollama can reuse
     # it from its cache (filled by the warm-up at start) instead of re-reading it.
     return f"""Te llamas {AGENT_NAME} y eres el asistente de voz del laboratorio; hablas con una persona por teléfono.
@@ -194,21 +216,21 @@ def clean_for_speech(text: str, max_sentences: int = 3) -> str:
 
 
 # --- Piper TTS + conversion for Asterisk ------------------------------------
-@functools.lru_cache(maxsize=1)
-def piper_voice():
-    """Load the voice once per process (about a second)."""
+@functools.lru_cache(maxsize=4)
+def piper_voice(name: str = VOICE):
+    """Load each voice once per process (about a second)."""
     from piper import PiperVoice
 
-    model = VOICE_DIR / f"{VOICE}.onnx"
+    model = VOICE_DIR / f"{name}.onnx"
     if not model.exists():
         raise AgentError(f"Piper voice not found: {model}")
     return PiperVoice.load(model)
 
 
-def synthesize(text: str, out_wav: Path) -> None:
-    """Text -> WAV with Piper (22.05 kHz for 'medium' voices)."""
+def synthesize(text: str, out_wav: Path, lang: str = "es") -> None:
+    """Text -> WAV with Piper (22.05 kHz for 'medium' voices), voice of the language."""
     with wave.open(str(out_wav), "wb") as wav_file:
-        piper_voice().synthesize_wav(text, wav_file)
+        piper_voice(VOICES[lang]).synthesize_wav(text, wav_file)
 
 
 def to_asterisk_wav(src: Path, dst: Path) -> None:

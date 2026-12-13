@@ -79,7 +79,8 @@ Asterisk runs behind Kamailio: phones never register to Asterisk, they only call
 |--------|---------|-------------|
 | `600`  | Echo test | Call `600`: after the intro you hear your own voice. Press `#` to finish. |
 | `700`  | IVR menu | Call `700`: "Hello. Press 1 for echo, press 2 for time." `1` → echo test, `2` → current time (timezone `TZ` in `.env`). No key in 7 s → goodbye. |
-| `800`  | Voice agent (v3) | Call `800` and talk: a local AI answers, turn by turn. Say "adiós" to finish. See [Voice agent v3](#voice-agent-v3). |
+| `800`  | Voice agent (v3), Spanish | Call `800` and talk: a local AI answers, turn by turn. Say "adiós" to finish. See [Voice agent v3](#voice-agent-v3). |
+| `801`  | Voice agent (v3), Romanian | The same agent in Romanian. Say "la revedere" to finish. See [Romanian](#romanian-extension-801). |
 | `*97`  | Your voicemail | Call `*97` from `1001` or `1002`: listen to and manage your messages. No PIN asked (Kamailio already authenticated you). |
 
 **Voicemail on missed calls:** a call to `1001` or `1002` goes to the callee's mailbox on Asterisk when:
@@ -90,7 +91,7 @@ Asterisk runs behind Kamailio: phones never register to Asterisk, they only call
 
 To test it: unregister 1002 (or let it ring 20 s), call it from 1001 and leave a message after the beep. Then call `*97` from 1002 to listen to it.
 
-Only authenticated local users can call `600`, `700`, `800` and `*97`. Requests coming from Asterisk (`127.0.0.1:5080`) are accepted by Kamailio without authentication.
+Only authenticated local users can call `600`, `700`, `800`, `801` and `*97`. Requests coming from Asterisk (`127.0.0.1:5080`) are accepted by Kamailio without authentication.
 
 Asterisk can only answer on `127.0.0.1`, so its SDP says `c=IN IP4 127.0.0.1`. Kamailio replaces that address in Asterisk's replies with the host IP the phone used, so the phone sends its audio (RTP, UDP 10000-10999) straight to Asterisk. In Phase 3 rtpengine will take over media handling.
 
@@ -183,7 +184,7 @@ you speak ──► Asterisk Record() ──► faster-whisper ──► Ollama 
                                                            phrase plays meanwhile)
 ```
 
-- Extension `800` runs `AGI(agi://127.0.0.1:4573/conversation)`. The **`agent-server`** service (same image as the agent, started by `docker compose up`) is a FastAGI server in Python that drives the call.
+- Extension `800` (Spanish) and `801` (Romanian) run `AGI(agi://127.0.0.1:4573/conversation,<es|ro>)`. The **`agent-server`** service (same image as the agent, started by `docker compose up`) is a FastAGI server in Python that drives the call.
 - Greeting → you talk → the agent answers → you talk... The call ends when you say **"adiós"** (or "hasta luego", "chao", "eso es todo"...), after **2 silent turns** in a row ("¿Sigues ahí?" after the first one) or when you hang up. Press `#` to end your turn without waiting for the silence.
 - The agent is called **Nora** (`AGENT_NAME` in `.env`): it says so in the greeting and the system prompt.
 - The system prompt includes **today's date, weekday and time** (`TZ` in `.env`) and asks for very short, natural Spanish answers without emojis or markdown. The v2 `--prompt` mode uses the date and time too.
@@ -193,7 +194,7 @@ you speak ──► Asterisk Record() ──► faster-whisper ──► Ollama 
 ### Usage
 
 ```bash
-sudo docker compose up -d --build        # first build downloads Whisper (base ~150 MB) and Piper
+sudo docker compose up -d --build        # first build downloads Whisper (base ~150 MB + small ~500 MB) and 2 Piper voices
 sudo docker compose logs -f agent-server # watch the conversation
 ```
 
@@ -210,6 +211,22 @@ Try the whole pipeline without a phone (Piper's voice plays the caller, converte
 ```bash
 sudo docker compose exec agent-server python agent_server.py --simulate "Hola, ¿qué día es hoy?" "Cuéntame un chiste corto" "Vale, adiós"
 ```
+
+### Romanian (extension 801)
+
+Call **`801`** to talk to the same agent in Romanian. Everything is still local and free:
+
+- Speech to text: Whisper **`small`** with the language fixed to Romanian (`WHISPER_MODEL_RO`). `base` garbles Romanian on 8 kHz phone audio ("Spune-mi o glumă scurtă" → "Spunem obruma scorta"); `small` gets it right but takes ~2x longer than `base` (about 2 s per phrase on your PC).
+- Voice: Piper **`ro_RO-mihai-medium`** (male), downloaded at build time.
+- LLM: the same Ollama model with a **system prompt written in Romanian** (date and time included); `gemma3:4b` writes decent Romanian. Greeting, filler phrases ("Hmm, stai puțin.", "Bine, o secundă."...) and goodbye are in Romanian.
+- Finish with "la revedere", "pa", "ciao", "asta e tot", "noapte bună"...
+- Why a separate extension instead of detecting the language: Whisper's language detection often confuses Spanish and Romanian on short phrases from a phone line, and one wrong turn makes the agent answer in the wrong language.
+
+```bash
+sudo docker compose exec agent-server python agent_server.py --lang ro --simulate "Bună ziua, cum te numești?" "Ce zi este azi?" "Mulțumesc, la revedere."
+```
+
+RAM: Whisper `small` adds ~1 GB (both Whisper models stay loaded so that neither extension pays a load on its first turn).
 
 ### Latency
 
@@ -234,7 +251,8 @@ Expected now, from the end of your phrase: filler after **~1 s of silence + ~1 s
 |----------|---------|--------------|
 | `OLLAMA_MODEL` | `gemma3:4b` | LLM. **Faster alternatives:** `qwen2.5:1.5b` (~1 GB, about 2-3x faster, simpler Spanish) or `llama3.2:3b` (~2 GB, in between). Downloaded on first use. |
 | `OLLAMA_KEEP_ALIVE` | `-1` | how long Ollama keeps the model in RAM (`-1` = always; e.g. `30m` to free RAM) |
-| `WHISPER_MODEL` | `base` | `tiny`, `base` or `small` (more accurate, ~2x slower). Baked into the image: run `sudo docker compose build agent-server` after changing it. |
+| `WHISPER_MODEL` | `base` | Whisper for Spanish (800): `tiny`, `base` or `small` (more accurate, ~2x slower). Baked into the image: run `sudo docker compose build agent-server` after changing it. |
+| `WHISPER_MODEL_RO` | `small` | Whisper for Romanian (801); same rules. `base` is not good enough for Romanian. |
 | `AGENT_NAME` | `Nora` | the agent's name |
 | `RECORD_SILENCE_SECONDS` | `1` | seconds of silence that end your turn (whole seconds) |
 
@@ -284,12 +302,12 @@ Real problems found while testing the lab with Linphone on the same PC as Kamail
 ├── agent/
 │   ├── Dockerfile            # Python + Piper + faster-whisper + models, checked at build time
 │   ├── agentlib.py           # Shared: Ollama client, prompts with date/time, Piper, sox, spool
-│   ├── agent_server.py       # Voice agent v3: FastAGI conversation server (extension 800)
+│   ├── agent_server.py       # Voice agent v3: FastAGI conversation server (800 Spanish, 801 Romanian)
 │   └── call_me.py            # Voice agent: call a user and say a message (v1) or an LLM-written one (v2)
 ├── asterisk/
 │   ├── Dockerfile            # Ubuntu 24.04 + Asterisk 20, config validated at build time
 │   ├── check-config.sh       # Build-time check: modules, endpoint, dialplan, mailboxes
-│   └── config/               # Minimal config: pjsip, extensions (600/700/800/*97, agent-call), voicemail...
+│   └── config/               # Minimal config: pjsip, extensions (600/700/800/801/*97, agent-call), voicemail...
 ├── kamailio/
 │   ├── Dockerfile            # Debian + Kamailio + MySQL module, config validated at build time
 │   └── kamailio.cfg          # Routing: AUTH, REGISTRAR, SERVICES, LOCATION, VOICEMAIL, MEDIA_FIX
