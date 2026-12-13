@@ -179,7 +179,9 @@ A **turn-based phone conversation**, all local and free: call `800` and talk to 
 ```
 you speak ──► Asterisk Record() ──► faster-whisper ──► Ollama ──► Piper ──► Asterisk Playback ──► you hear
                (ends after 1 s        (speech to text,   (gemma3:4b,  (text to
-                of silence, max 15 s)  Whisper "base")     keeps the    speech)
+                of silence, max 15 s;  Whisper "base")     keeps the    speech)
+                waits up to 8 s for
+                you to start)
                                                            history; a short filler
                                                            phrase plays meanwhile)
 ```
@@ -189,7 +191,9 @@ you speak ──► Asterisk Record() ──► faster-whisper ──► Ollama 
 - The agent is called **Nora** (`AGENT_NAME` in `.env`): it says so in the greeting and the system prompt.
 - The system prompt includes **today's date, weekday and time** (`TZ` in `.env`) and asks for very short, natural Spanish answers without emojis or markdown. The v2 `--prompt` mode uses the date and time too.
 - End of turn = **1 s of silence** (`RECORD_SILENCE_SECONDS`; Asterisk only accepts whole seconds). If it cuts you off mid-sentence, set it to 2.
-- Speech to text: **faster-whisper `base`** (int8, CPU), `WHISPER_MODEL` in `.env`.
+- **Time to start talking:** Asterisk counts that silence from the start of the recording, so on its own a turn would end after 1 s if you had not started yet. The agent restarts the recording while it only holds silence, for up to **8 s** (`SPEECH_WAIT_SECONDS`), before it says "¿Sigues ahí?". The log shows it as `record 5.2s in 5 part(s)`.
+- Speech to text: **faster-whisper `base`** (int8, CPU), `WHISPER_MODEL` in `.env`, with **temperature 0 and no fallback**: Whisper's default retries at higher temperatures when the text looks repetitive, and phrases like "No, no, no..." took 12-35 s; now ~1 s.
+- **G.722 (HD voice):** Asterisk offers `g722` first, then `ulaw`, `alaw`, `gsm`, and the agent records at 16 kHz (`wav16`). If your softphone has G.722 enabled, Whisper gets wideband audio (clearly better, above all in Romanian); otherwise G.711 is used as before.
 
 ### Usage
 
@@ -217,6 +221,8 @@ sudo docker compose exec agent-server python agent_server.py --simulate "Hola, �
 Call **`801`** to talk to the same agent in Romanian. Everything is still local and free:
 
 - Speech to text: Whisper **`small`** with the language fixed to Romanian (`WHISPER_MODEL_RO`). `base` garbles Romanian on 8 kHz phone audio ("Spune-mi o glumă scurtă" → "Spunem obruma scorta"); `small` gets it right but takes ~2x longer than `base` (about 2 s per phrase on your PC).
+- Romanian decoding uses **beam search 5** (`WHISPER_BEAM_SIZE_RO`) and a short Romanian **initial prompt** (`WHISPER_PROMPT_RO`) that steers Whisper towards Romanian with diacritics and punctuation. Measured here on 8 kHz audio: "Ce vremea fii mâine" → "Ce vremea fie mâine", and with G.722 (16 kHz) "Ce vreme va fi mâine" (correct). Costs ~0.3 s per phrase.
+- **Enable G.722 in the softphone** you call 801 from (and put it first): it is the biggest improvement for Romanian.
 - Voice: Piper **`ro_RO-mihai-medium`** (male), downloaded at build time.
 - LLM: the same Ollama model with a **system prompt written in Romanian** (date and time included); `gemma3:4b` writes decent Romanian. Greeting, filler phrases ("Hmm, stai puțin.", "Bine, o secundă."...) and goodbye are in Romanian.
 - Finish with "la revedere", "pa", "ciao", "asta e tot", "noapte bună"...
@@ -255,6 +261,9 @@ Expected now, from the end of your phrase: filler after **~1 s of silence + ~1 s
 | `WHISPER_MODEL_RO` | `small` | Whisper for Romanian (801); same rules. `base` is not good enough for Romanian. |
 | `AGENT_NAME` | `Nora` | the agent's name |
 | `RECORD_SILENCE_SECONDS` | `1` | seconds of silence that end your turn (whole seconds) |
+| `SPEECH_WAIT_SECONDS` | `8` | how long the agent waits for you to start talking before the turn counts as silent |
+| `WHISPER_BEAM_SIZE` / `WHISPER_BEAM_SIZE_RO` | `1` / `5` | Whisper beam size for Spanish / Romanian (1 = greedy, fastest) |
+| `WHISPER_PROMPT_RO` | a short Romanian phrase | Whisper initial prompt for Romanian (`WHISPER_PROMPT` for Spanish, empty by default) |
 
 After changing `.env`: `sudo docker compose up -d agent-server`. RAM: Whisper `base` ~300 MB plus Ollama ~4-5 GB with `gemma3:4b` (~1.5 GB with `qwen2.5:1.5b`), kept loaded all the time.
 
@@ -272,6 +281,18 @@ This is still a **LAN lab**: run it only on a local network, never on a public I
 ## Troubleshooting
 
 Real problems found while testing the lab with Linphone on the same PC as Kamailio and an iPhone on the same WiFi.
+
+### Voice agent: "¿Sigues ahí?" right after the greeting, or the call hangs up when you take a moment to answer
+
+Asterisk's `RECORD FILE ... s=1` counts the silence from the start of the recording, so a turn ended after 1 s if you had not started talking, and two of those hung up the call. Fixed: the agent restarts the recording while it only holds silence, up to `SPEECH_WAIT_SECONDS` (8 s). If background noise on your line stops that (the recording is not pure silence), the turn is still transcribed and Whisper's VAD drops the noise.
+
+### Voice agent: very slow answer (10-30 s) after a repetitive phrase ("Nu, nu, nu...")
+
+Whisper's default temperature fallback re-decoded repetitive text several times. Fixed with temperature 0, no fallback, and a token cap proportional to the length of the recording. `stt` in the log should stay at ~0.5 s (`base`) / ~1.5 s (`small`).
+
+### Voice agent: Romanian is badly transcribed
+
+Check in `sudo docker compose logs asterisk` / the softphone that the call uses **G.722** (`core show channels verbose` → `g722`). If the softphone does not offer G.722, enable it in its codec settings. With G.711 the audio is 8 kHz and Whisper `small` makes more mistakes.
 
 1. **Registration fails (red icon) when the softphone runs on the same host.**
    Linphone also used port 5060, so Kamailio's `200 OK` went back to Kamailio itself and Linphone kept retransmitting `REGISTER`.

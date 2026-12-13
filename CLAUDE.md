@@ -29,9 +29,6 @@ The owner runs it on a ThinkPad (Ubuntu, CPU only) with `sudo docker compose up 
 - `modules.conf` uses `autoload=no` with an explicit module list: add the modules you need.
 - faster-whisper: never let it decode files (PyAV breaks); decode with sox to 16 kHz float32 numpy (`load_audio_16k`).
 - AGI `RECORD FILE ... s=N`: silence only in whole seconds, and it is counted **from the start** of the recording (res_agi).
-
-## Known open issues (voice agent v3)
-
-1. With `s=1`, if the caller does not start talking within 1 s the turn is empty; two of them hang up the call. Fix: re-record without counting it as silence, up to ~8 s of waiting.
-2. Whisper sometimes takes 15 s on repetitions ("Nu, nu, nu..."): use temperature 0 without fallback.
-3. Romanian STT on 8 kHz is poor with `small`: try G.722 + `wav16` recording, `beam_size=5`, a Romanian `initial_prompt`.
+- A turn waits for the caller to start talking by re-recording while the recording is pure silence (`AGI.listen`, `SPEECH_WAIT_SECONDS`); do not count those as silent turns.
+- faster-whisper: `temperature=0.0` (no fallback) and a `max_new_tokens` cap, otherwise repetitive speech takes 12-35 s.
+- The agent records `wav16` (files end in `.wav16`; sox needs `-t wav`); PJSIP offers `g722` first (`codec_g722`, `codec_resample` in modules.conf).

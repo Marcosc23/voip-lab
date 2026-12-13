@@ -20,11 +20,12 @@ check() {   # check "<CLI command>" "<text the output must contain>"
     fi
 }
 
-for m in chan_pjsip res_pjsip_endpoint_identifier_ip res_rtp_asterisk app_echo app_voicemail app_sayunixtime pbx_spool res_agi; do
+for m in chan_pjsip res_pjsip_endpoint_identifier_ip res_rtp_asterisk app_echo app_voicemail app_sayunixtime pbx_spool res_agi codec_g722 codec_resample format_wav; do
     check "module show like ${m}.so" "1 modules loaded"
 done
 check "pjsip show transport transport-udp" "0.0.0.0:5080"
 check "pjsip show endpoint kamailio"       "Match: 127.0.0.1"
+check "pjsip show endpoint kamailio"       "g722"
 check "dialplan show 600@from-kamailio"    "Echo()"
 check "dialplan show 700@from-kamailio"    "ivr-main"
 check "dialplan show s@ivr-main"           "WaitExten"

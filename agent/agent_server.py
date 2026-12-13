@@ -4,8 +4,9 @@
 Asterisk extensions 800 (Spanish) and 801 (Romanian) run
 AGI(agi://127.0.0.1:4573/conversation,<es|ro>). For each call:
 
-    greeting -> [ RECORD FILE (stops after 1 s of silence, max 15 s)
-                  -> faster-whisper (STT, CPU)
+    greeting -> [ RECORD FILE wav16 (stops after 1 s of silence, max 15 s; while the
+                  caller has not started talking it is restarted, up to ~8 s)
+                  -> faster-whisper (STT, CPU, temperature 0, no fallback)
                   -> Ollama (LLM, with the conversation history) + Piper (TTS),
                      in a worker thread while a short filler phrase plays
                   -> STREAM FILE ]  ... repeat
@@ -52,6 +53,17 @@ WHISPER_MODELS = {"es": WHISPER_MODEL, "ro": WHISPER_MODEL_RO}
 LANGS = ("es", "ro")       # 800 = Spanish, 801 = Romanian (first AGI argument)
 WHISPER_DIR = os.environ.get("WHISPER_DIR", "/opt/whisper")
 WHISPER_THREADS = int(os.environ.get("WHISPER_THREADS", "0"))     # 0 = all cores
+# Beam search: 1 = greedy (fastest). Romanian is harder on phone audio and gains
+# accuracy with a beam of 5.
+WHISPER_BEAM = {"es": int(os.environ.get("WHISPER_BEAM_SIZE", "1")),
+                "ro": int(os.environ.get("WHISPER_BEAM_SIZE_RO", "5"))}
+# Initial prompt: a short text in the expected style (language, diacritics,
+# punctuation) that steers Whisper. Helps Romanian a lot; not needed for Spanish.
+WHISPER_PROMPT = {
+    "es": os.environ.get("WHISPER_PROMPT", "").strip() or None,
+    "ro": os.environ.get("WHISPER_PROMPT_RO", "").strip()
+          or "Bună ziua. Da, sigur, mulțumesc. Ce mai faci? Vorbim în limba română, la telefon.",
+}
 LLM_TIMEOUT = int(os.environ.get("CONVERSATION_LLM_TIMEOUT", "60"))
 # Answers are one or two short sentences (~25-40 Spanish words): a low cap keeps
 # generation short; an answer cut by the cap loses its unfinished last sentence.
@@ -61,6 +73,15 @@ LLM_MAX_TOKENS = int(os.environ.get("CONVERSATION_MAX_TOKENS", "60"))
 # seconds, so 1 is the minimum.
 RECORD_SILENCE_S = max(1, int(os.environ.get("RECORD_SILENCE_SECONDS", "1")))
 RECORD_MAX_MS = 1000 * int(os.environ.get("RECORD_MAX_SECONDS", "15"))   # longest user turn
+# res_agi counts the silence from the start of the recording, so a caller who
+# needs more than RECORD_SILENCE_S to start talking would get an empty turn.
+# While a recording is only silence it is restarted, up to this many seconds,
+# before the turn counts as silent.
+SPEECH_WAIT_S = float(os.environ.get("SPEECH_WAIT_SECONDS", "8"))
+# Recording format: wav16 = 16 kHz. With a G.722 phone this keeps the wideband
+# audio (much better STT, above all for Romanian); with G.711 Asterisk just
+# upsamples the 8 kHz audio.
+RECORD_FORMAT = "wav16"
 FILLER_DELAY_S = 0.3       # no filler if the reply is ready within this time
 MAX_SILENT_TURNS = 2       # this many silent turns in a row -> goodbye
 MAX_TURNS = 20
@@ -124,19 +145,28 @@ def load_audio_16k(wav_path: Path):
     import numpy as np
 
     raw = subprocess.run(
-        ["sox", str(wav_path), "-t", "raw", "-r", "16000", "-c", "1", "-b", "16",
+        ["sox", "-t", "wav", str(wav_path), "-t", "raw", "-r", "16000", "-c", "1", "-b", "16",
          "-e", "signed-integer", "-L", "-"],
         check=True, capture_output=True).stdout
     return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
 
 
 def transcribe(wav_path: Path, lang: str = "es") -> str:
-    """Spanish STT on CPU. Greedy decoding + VAD: fast and drops pure noise."""
+    """STT on CPU with VAD (drops pure noise).
+
+    temperature 0 with no fallback: by default Whisper re-decodes a segment at
+    temperatures 0.2...1.0 when the text looks repetitive (compression ratio),
+    and repetitive speech such as "Nu, nu, nu..." triggered up to 15 s of
+    retries. A token cap proportional to the audio length also stops runaway
+    repetition loops."""
     audio = load_audio_16k(wav_path)
+    seconds = len(audio) / 16000
     with _whisper_lock:
         segments, _ = whisper_model(WHISPER_MODELS[lang]).transcribe(
-            audio, language=lang, beam_size=1, vad_filter=True,
-            condition_on_previous_text=False)
+            audio, language=lang, beam_size=WHISPER_BEAM[lang],
+            temperature=0.0, initial_prompt=WHISPER_PROMPT[lang],
+            without_timestamps=True, max_new_tokens=min(220, int(seconds * 10) + 20),
+            vad_filter=True, condition_on_previous_text=False)
         return " ".join(s.text.strip() for s in segments).strip()
 
 
@@ -213,9 +243,24 @@ class AGI:
     def play(self, wav: Path) -> None:
         self.cmd(f'STREAM FILE {wav.with_suffix("")} ""')
 
-    def record(self, base: Path) -> None:
-        # format wav (8 kHz), "#" ends the turn too, offset 0, stop after N s of silence
-        self.cmd(f"RECORD FILE {base} wav # {RECORD_MAX_MS} 0 s={RECORD_SILENCE_S}")
+    def record(self, base: Path) -> Path:
+        # "#" ends the turn too, offset 0, stop after N s of silence (counted from the start)
+        self.cmd(f"RECORD FILE {base} {RECORD_FORMAT} # {RECORD_MAX_MS} 0 s={RECORD_SILENCE_S}")
+        return base.with_suffix("." + RECORD_FORMAT)
+
+    def listen(self, base: Path) -> tuple[Path | None, int]:
+        """Record one caller turn. While the caller has not started talking, each
+        recording ends after RECORD_SILENCE_S of pure silence: restart it (without
+        counting it as a silent turn) for up to SPEECH_WAIT_S. Returns the recording
+        with speech (None if the caller stayed silent) and how many were made."""
+        start, part = time.time(), 0
+        while True:
+            part += 1
+            wav = self.record(base.with_name(f"{base.name}-{part}"))
+            if not is_silent(wav):
+                return wav, part
+            if time.time() - start >= SPEECH_WAIT_S:
+                return None, part
 
 
 # --- LLM + TTS of one turn (runs while the filler plays) ---------------------
@@ -277,19 +322,18 @@ def conversation(agi: AGI) -> None:
         agi.play(prompts / "greeting.wav")
         for turn in range(1, MAX_TURNS + 1):
             t0 = time.time()
-            rec = workdir / f"user-{turn}"
-            agi.record(rec)
+            rec, parts = agi.listen(workdir / f"user-{turn}")
             t_rec = time.time() - t0
 
             text, t_stt = "", 0.0
-            if not is_silent(rec.with_suffix(".wav")):
+            if rec is not None:
                 t1 = time.time()
-                text = transcribe(rec.with_suffix(".wav"), lang)
+                text = transcribe(rec, lang)
                 t_stt = time.time() - t1
             if not text:
                 silent_turns += 1
                 log(f"{tag}[turn {turn}] silence ({silent_turns}/{MAX_SILENT_TURNS}) "
-                    f"record {t_rec:.1f}s stt {t_stt:.1f}s")
+                    f"record {t_rec:.1f}s in {parts} part(s), stt {t_stt:.1f}s")
                 if silent_turns >= MAX_SILENT_TURNS:
                     agi.play(prompts / "goodbye.wav")
                     log(f"{tag} two silent turns: goodbye")
@@ -297,7 +341,7 @@ def conversation(agi: AGI) -> None:
                 agi.play(prompts / "still_there.wav")
                 continue
             silent_turns = 0
-            log(f"{tag}[turn {turn}] heard: \"{text}\" (record {t_rec:.1f}s, stt {t_stt:.1f}s)")
+            log(f"{tag}[turn {turn}] heard: \"{text}\" (record {t_rec:.1f}s in {parts} part(s), stt {t_stt:.1f}s)")
 
             if is_goodbye(text, lang):
                 agi.play(prompts / "goodbye.wav")
@@ -423,7 +467,8 @@ def serve() -> int:
     t = time.time()
     render_prompts()
     log(f"[agent-server] {AGENT_NAME}: phrases rendered with Piper in {time.time() - t:.1f}s "
-        f"(Whisper es={WHISPER_MODEL} ro={WHISPER_MODEL_RO}, LLM {OLLAMA_MODEL}, end of turn after {RECORD_SILENCE_S}s of silence)")
+        f"(Whisper es={WHISPER_MODEL} ro={WHISPER_MODEL_RO}, LLM {OLLAMA_MODEL}, end of turn after "
+        f"{RECORD_SILENCE_S}s of silence, waits up to {SPEECH_WAIT_S:.0f}s for the caller to start)")
     server = Server((host, int(port)), Handler)
     threading.Thread(target=warm_up, daemon=True).start()
     log(f"[agent-server] FastAGI listening on {AGI_LISTEN} (call 800 Spanish, 801 Romanian)")
