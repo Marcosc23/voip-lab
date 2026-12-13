@@ -81,6 +81,7 @@ Asterisk runs behind Kamailio: phones never register to Asterisk, they only call
 | `700`  | IVR menu | Call `700`: "Hello. Press 1 for echo, press 2 for time." `1` → echo test, `2` → current time (timezone `TZ` in `.env`). No key in 7 s → goodbye. |
 | `800`  | Voice agent (v3), Spanish | Call `800` and talk: a local AI answers, turn by turn. Say "adiós" to finish. See [Voice agent v3](#voice-agent-v3). |
 | `801`  | Voice agent (v3), Romanian | The same agent in Romanian. Say "la revedere" to finish. See [Romanian](#romanian-extension-801). |
+| `802`  | Follow-up pilot by voice, Romanian | The fixed 4-question follow-up script; your extension is the "client" and a summary is saved when you hang up. See [Test it by phone](#test-it-by-phone-extension-802). |
 | `*97`  | Your voicemail | Call `*97` from `1001` or `1002`: listen to and manage your messages. No PIN asked (Kamailio already authenticated you). |
 
 **Voicemail on missed calls:** a call to `1001` or `1002` goes to the callee's mailbox on Asterisk when:
@@ -91,7 +92,7 @@ Asterisk runs behind Kamailio: phones never register to Asterisk, they only call
 
 To test it: unregister 1002 (or let it ring 20 s), call it from 1001 and leave a message after the beep. Then call `*97` from 1002 to listen to it.
 
-Only authenticated local users can call `600`, `700`, `800`, `801` and `*97`. Requests coming from Asterisk (`127.0.0.1:5080`) are accepted by Kamailio without authentication.
+Only authenticated local users can call `600`, `700`, `800`, `801`, `802` and `*97`. Requests coming from Asterisk (`127.0.0.1:5080`) are accepted by Kamailio without authentication.
 
 Asterisk can only answer on `127.0.0.1`, so its SDP says `c=IN IP4 127.0.0.1`. Kamailio replaces that address in Asterisk's replies with the host IP the phone used, so the phone sends its audio (RTP, UDP 10000-10999) straight to Asterisk. In Phase 3 rtpengine will take over media handling.
 
@@ -265,13 +266,13 @@ Expected now, from the end of your phrase: filler after **~1 s of silence + ~1 s
 | `SPEECH_WAIT_SECONDS` | `8` | how long the agent waits for you to start talking before the turn counts as silent |
 | `WHISPER_BEAM_SIZE` / `WHISPER_BEAM_SIZE_RO` | `1` / `5` | Whisper beam size for Spanish / Romanian (1 = greedy, fastest) |
 | `WHISPER_PROMPT_RO` | a short Romanian phrase | Whisper initial prompt for Romanian (`WHISPER_PROMPT` for Spanish, empty by default) |
-| `FOLLOWUP_OWNER_NAME` | (none) | follow-up pilot: the distributor's full name (required for `--followup`); see [Follow-up call pilot](#follow-up-call-pilot-simulation-only) |
+| `FOLLOWUP_OWNER_NAME` | (none) | follow-up pilot: the distributor's full name (required for extension `802` and `--followup`); see [Follow-up call pilot](#follow-up-call-pilot) |
 
 After changing `.env`: `sudo docker compose up -d agent-server`. RAM: Whisper `base` ~300 MB plus Ollama ~4-5 GB with `gemma3:4b` (~1.5 GB with `qwen2.5:1.5b`), kept loaded all the time.
 
-## Follow-up call pilot (simulation only)
+## Follow-up call pilot
 
-A pilot for a distributor (of nutrition products) who follows up their clients every week by phone or WhatsApp. An assistant calls the client, asks **four short questions in Romanian** and writes a structured summary, so the distributor only calls in person the clients who need it. **For now it is only a text simulation**: no calls, no SIP trunk, nothing paid. Code: `agent/followup.py` (engine), `agent_server.py --followup` (simulation).
+A pilot for a distributor (of nutrition products) who follows up their clients every week by phone or WhatsApp. An assistant calls the client, asks **four short questions in Romanian** and writes a structured summary, so the distributor only calls in person the clients who need it. **For now it is a lab test only**: you play the client by calling extension **`802`** from your own softphone, or by typing in the text simulation. No calls to real clients, no SIP trunk, nothing paid. Code: `agent/followup.py` (engine, the same for both), `agent_server.py` (`followup_call` for 802, `--followup` for the text simulation).
 
 The script (formal register, *dumneavoastră*), always the same fixed phrases:
 
@@ -289,7 +290,68 @@ Also: an empty answer → "Mai sunteți acolo?" (two in a row end the call); a g
 - Health questions or remarks (medicines, illnesses, pain, pregnancy, "is it healthy...", diets...) are detected; the assistant says "Pentru întrebări de sănătate nu vă pot da sfaturi. Este o întrebare pentru *&lt;first name&gt;*, i-o transmit eu." and goes on with the script. The summary lists them and marks the client **to call**.
 - The LLM (Ollama, optional) only condenses the answers for the summary. Its system prompt repeats the limits, and its text is thrown away (rule-based summary instead) if it contains advice or promises (`recomand`, `ar trebui`, `dietă`, `garantat`...), is too long or is not valid JSON. It never decides the yes/no fields.
 
-**Summary**, in Romanian, saved as Markdown + JSON in **`private/followups/`** (git-ignored, folder `0700`, files `0600`; `FOLLOWUP_DIR` to change it): client (the name or id you pass), date and time (`TZ`), duration, outcome, how it goes (good / not so good / unclear, with the client's words), needs product (yes/no/unclear and what), wants a call, health questions, **what to do** (call or not, and why: asked for a call, health question, bad week, unclear answer, call cut) and the whole conversation. **Never commit real client data**: use ids such as `Client-01` in tests.
+**Summary**, in Romanian, saved as Markdown + JSON (folder `0700`, files `0600`; `FOLLOWUP_DIR` to change it) in the Docker volume **`followups`** for calls to `802`, or in **`private/followups/`** (git-ignored) for the local text simulation: client (the name or id you pass), date and time (`TZ`), duration, outcome, how it goes (good / not so good / unclear, with the client's words), needs product (yes/no/unclear and what), wants a call, health questions, **what to do** (call or not, and why: asked for a call, health question, bad week, unclear answer, call cut) and the whole conversation. **Never commit real client data**: use ids such as `Client-01` in tests.
+
+### Test it by phone (extension 802)
+
+Same pieces as `801` (Asterisk records `wav16`, Whisper `small` in Romanian, waits up to 8 s for you to start, `#` ends your turn), but **the agent only plays the fixed phrases of the script**: Ollama is never asked what to say, only (optionally) to condense the summary after the call. The phrases are rendered with Piper **once, when `agent-server` starts** (log: `follow-up pilot (802): script rendered with Piper`), so after your answer you only wait for the end of turn (1 s of silence) plus Whisper (~1-2 s).
+
+The "client" is your **caller ID**: calling from `1001` writes a summary for client `1001`. No client names are used.
+
+1. In **`.env`**, put the distributor's name (the placeholder `"First Last"` is refused) and, if you want Romanian time in the summary, the timezone:
+
+   ```bash
+   FOLLOWUP_OWNER_NAME="Ana Pop"      # fictitious example: put the real name; .env is git-ignored
+   TZ=Europe/Bucharest                # optional: date/time of the summary (also used by the IVR)
+   ```
+
+2. Rebuild and start (Kamailio, Asterisk and `agent-server` changed):
+
+   ```bash
+   sudo docker compose up -d --build
+   sudo docker compose logs agent-server | grep -E "802|follow-up"
+   ```
+
+   You should see `follow-up pilot (802): script rendered with Piper in ...s` and `FastAGI listening on 127.0.0.1:4573 (call 800 Spanish, 801 Romanian, 802 follow-up pilot)`. If you see `WARNING: extension 802 (follow-up pilot) will refuse calls: FOLLOWUP_OWNER_NAME ...`, fix `.env` and run `sudo docker compose up -d agent-server`.
+
+3. Watch the call live in a second terminal: `sudo docker compose logs -f agent-server`
+
+4. From the softphone registered as `1001` (G.722 first in the codec list, as for `801`), **call `802`** and answer in Romanian. You should hear (male Piper voice):
+
+   | You hear | Say for a full call | Other cases to try |
+   |----------|---------------------|--------------------|
+   | "Bună ziua! Sunt asistentul virtual al doamnei Ana Pop. Vă sun pentru apelul săptămânal de urmărire. Aveți două minute?" | "Da, sigur." | "Nu am timp acum" → "Nicio problemă, vă mulțumesc! O zi bună și la revedere." and it hangs up (outcome `declined`) |
+   | "Cum v-a mers săptămâna aceasta cu planul?" | "Foarte bine, am slăbit un kilogram." | a health question, e.g. "Pot să iau shake-ul dacă am diabet?" → "Pentru întrebări de sănătate nu vă pot da sfaturi. Este o întrebare pentru Ana, i-o transmit eu." and the script goes on |
+   | "Vă mai ajunge produsul sau aveți nevoie să comandați ceva?" | "Nu mai am ceai, aș vrea să comand." | hang up here → partial summary, outcome `hung_up` |
+   | "Doriți să vă sune Ana ca să discutați?" | "Nu, mulțumesc." | stay silent twice → "Mai sunteți acolo?" + the question again, then "Vă mulțumesc! Ana va primi un rezumat. La revedere!" (outcome `no_answer`) |
+   | "Vă mulțumesc mult! Ana va primi un rezumat al discuției. O zi bună, la revedere!" and it hangs up | | "la revedere" at any point ends the call (outcome `goodbye`) |
+
+   The log shows every turn and, at the end, where the summary went:
+
+   ```
+   [followup 1797197884.1 from 1001] codec g722
+   [followup 1797197884.1 from 1001][turn 1] heard: "Da, sigur, spuneți." (record 3.7s in 2 part(s), stt 1.3s)
+   [followup 1797197884.1 from 1001] agent: Cum v-a mers săptămâna aceasta cu planul?
+   ...
+   [followup 1797197884.1 from 1001] outcome completed, summary (rules+llm) saved to /data/followups/2026-12-13_2338_1001.md
+   ```
+
+5. **Read the last summary** (it lives in the Docker volume `followups`, mounted at `/data/followups` in `agent-server`; there is no host folder, so nothing is created as root in your checkout):
+
+   ```bash
+   # The last summary (Markdown)
+   sudo docker compose exec agent-server sh -c 'cat "$(ls -t /data/followups/*.md | head -1)"'
+   # The same as JSON
+   sudo docker compose exec agent-server sh -c 'cat "$(ls -t /data/followups/*.json | head -1)"'
+   # All of them, newest first
+   sudo docker compose exec agent-server ls -lt /data/followups
+   # A copy owned by you (your shell writes the file, not Docker)
+   sudo docker compose exec -T agent-server sh -c 'cat "$(ls -t /data/followups/*.md | head -1)"' > ~/followup-last.md
+   ```
+
+   Files are named `<date>_<time>_<caller>.md` (e.g. `2026-12-13_2338_1001.md`, then `-2`, `-3`... within the same minute). They survive `docker compose up -d --build` and restarts; **`docker compose down -v` deletes them** (with the other volumes).
+
+If `FOLLOWUP_OWNER_NAME` is missing or still `"First Last"`, a call to `802` plays the generic Romanian error ("Îmi pare rău, acum nu pot să răspund...") and hangs up, the log says `ERROR: extension 802 cannot run: FOLLOWUP_OWNER_NAME ...`, no summary is written, and `800`/`801` keep working.
 
 ### Run the simulation
 
@@ -326,21 +388,23 @@ agent: Vă mulțumesc mult! Ana va primi un rezumat al discuției. O zi bună, l
 
 Options: `--answers "Da" "Bine" "Mai am" "Nu"` instead of typing; `--no-llm` for the rule-based summary only (without `--no-llm`, if Ollama is not reachable it says so and falls back to the rules).
 
-**For now the pilot's summaries are generated locally, outside Docker** (the command above, in `agent/`). The voice/FastAGI path is not wired to this mode yet, so `docker-compose.yml` mounts no host folder for it: inside the `agent-server` container `--followup` would write to `/tmp/followups`, which is lost when the container is recreated.
+The text simulation run on the host (the command above, in `agent/`) writes to `private/followups/`. Run inside the container (`sudo docker compose exec agent-server python agent_server.py --followup Client-01`), it writes to the `followups` volume like `802`.
 
-Tests (no Ollama, no audio; fictitious names only):
+Tests (no Ollama, no audio, no Asterisk; fictitious names only). `test_followup_voice` drives the real FastAGI server with a fake Asterisk on the socket (full call, no time, silence, hang-up mid-call, health question, missing/placeholder name with 800/801 still routed, phrases rendered once):
 
 ```bash
-cd agent && python3 -m unittest test_followup -v
+cd agent && python3 -m unittest test_followup test_followup_voice -v
 ```
 
 ### What is missing for real calls
 
-- **Phone path**: drive `FollowUp` from the FastAGI server (as `conversation` does for 800/801: Piper for the fixed phrases, Whisper `small` for Romanian) and start the call with a call file, as `call_me.py` does. Then test it on the lab's own softphones first.
+- **Outbound call**: `802` is the client calling the agent. For real use the agent has to call the client (a call file, as `call_me.py` does, into the same `followup` FastAGI script).
+- **Client identity**: the caller ID stands in for the client. Real calls need a client list (kept outside the repo, like the summaries) that maps each number to an id.
+- **Speech recognition on real voices**: tested here only with Piper's voice. On 8 kHz audio Whisper once heard "diabet" as "viabet" (the health question would not be flagged) and a bare "Da." as "Leu." (the question is asked again). Check with real people and G.722 before trusting the health flag.
 - **SIP trunk** to reach real phone numbers (a provider account, outbound route in Asterisk, caller ID): not set up, and it has a cost.
 - **Consent**: each client must agree beforehand to receive automated calls and to have their answers summarized (GDPR in Romania/EU: tell them what is stored, for how long, and how to opt out). The intro already says it is a virtual assistant.
 - **Calling hours and retries**: only on reasonable days and hours in the client's time zone, a limit of attempts, and a do-not-call list.
-- **Client list**: kept outside the repo, like the summaries (`private/`).
+- **Client list**: kept outside the repo, like the summaries (`private/`, the `followups` volume).
 
 ## Security note
 
@@ -372,7 +436,14 @@ Whisper's default temperature fallback re-decoded repetitive text several times.
 
 ### Follow-up pilot: "FOLLOWUP_OWNER_NAME is not set" or "is still the .env.example placeholder"
 
-The name is kept out of the repo on purpose, and the example value `"First Last"` is refused so the assistant never introduces itself with it. Export the distributor's real name before running `agent_server.py --followup` (e.g. `export FOLLOWUP_OWNER_NAME="Ana Pop"`, a fictitious example), or pass `--owner "Ana Pop"`.
+The name is kept out of the repo on purpose, and the example value `"First Last"` is refused so the assistant never introduces itself with it.
+
+- **Extension 802** (you hear "Îmi pare rău, acum nu pot să răspund..." and the call ends; the log says `ERROR: extension 802 cannot run`): set `FOLLOWUP_OWNER_NAME` in `.env`, then `sudo docker compose up -d agent-server` (it is read when the container starts; `--owner` does not apply to 802).
+- **Text simulation**: export the distributor's real name before running `agent_server.py --followup` (e.g. `export FOLLOWUP_OWNER_NAME="Ana Pop"`, a fictitious example), or pass `--owner "Ana Pop"`.
+
+### Follow-up pilot: no summary after a call to 802
+
+Look for the `[followup ...]` lines in `sudo docker compose logs agent-server`: the last ones say `summary (...) saved to /data/followups/...` or `ERROR: could not save the summary`. Summaries are inside the `followups` volume, not in `private/` (see [Test it by phone](#test-it-by-phone-extension-802) to read them). If the call never reached the agent (you hear "sorry, you're having problems" in English), `agent-server` was down: `sudo docker compose ps agent-server`.
 
 ### Voice agent: Romanian is badly transcribed
 
@@ -405,19 +476,20 @@ If it is still not good enough with G.722, `WHISPER_MODEL_RO=medium` is more acc
 ```
 .
 ├── .env.example              # Copy to .env: MySQL credentials, SIP test passwords, timezone, pilot name
-├── private/                  # git-ignored: follow-up summaries, created by the local simulation (real client data)
+├── private/                  # git-ignored: follow-up summaries of the local text simulation (802 uses the "followups" volume)
 ├── docker-compose.yml        # MySQL 8 + Kamailio + Asterisk (host networking) + Ollama + agent-server + agent (on demand)
 ├── agent/
 │   ├── Dockerfile            # Python + Piper + faster-whisper + models, checked at build time
 │   ├── agentlib.py           # Shared: Ollama client, prompts with date/time, Piper, sox, spool
-│   ├── agent_server.py       # Voice agent v3: FastAGI conversation server (800 Spanish, 801 Romanian)
+│   ├── agent_server.py       # Voice agent v3: FastAGI server (800 Spanish, 801 Romanian, 802 follow-up pilot)
 │   ├── followup.py           # Follow-up call pilot: fixed Romanian script, limits, summary (--followup)
 │   ├── test_followup.py      # Tests of the follow-up pilot (python3 -m unittest test_followup)
+│   ├── test_followup_voice.py # Tests of 802 through the FastAGI server with a fake Asterisk
 │   └── call_me.py            # Voice agent: call a user and say a message (v1) or an LLM-written one (v2)
 ├── asterisk/
 │   ├── Dockerfile            # Ubuntu 24.04 + Asterisk 20, config validated at build time
 │   ├── check-config.sh       # Build-time check: modules, endpoint, dialplan, mailboxes
-│   └── config/               # Minimal config: pjsip, extensions (600/700/800/801/*97, agent-call), voicemail...
+│   └── config/               # Minimal config: pjsip, extensions (600/700/800/801/802/*97, agent-call), voicemail...
 ├── kamailio/
 │   ├── Dockerfile            # Debian + Kamailio + MySQL module, config validated at build time
 │   └── kamailio.cfg          # Routing: AUTH, REGISTRAR, SERVICES, LOCATION, VOICEMAIL, MEDIA_FIX

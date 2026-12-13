@@ -104,7 +104,8 @@ services:
     volumes:
       - asterisk-spool:/var/spool/asterisk
 
-  # Voice agent v3: FastAGI server for extensions 800 (Spanish) and 801 (Romanian).
+  # Voice agent v3: FastAGI server for extensions 800 (Spanish), 801 (Romanian)
+  # and 802 (follow-up pilot).
   # Same image as "agent"; started by "docker compose up".
   agent-server:
     image: voip-lab-agent
@@ -128,10 +129,11 @@ services:
       WHISPER_BEAM_SIZE_RO: ${WHISPER_BEAM_SIZE_RO:-5}
       WHISPER_PROMPT: ${WHISPER_PROMPT:-}
       WHISPER_PROMPT_RO: ${WHISPER_PROMPT_RO:-}
-      # Follow-up pilot: not wired to the phone yet; its summaries are generated
-      # locally, outside Docker (see README). Internal path only, no host mount.
+      # Follow-up pilot (extension 802): the distributor's name (required; 802
+      # refuses calls without it) and where the call summaries are saved: the
+      # named volume "followups" (no host folder, see README to read them).
       FOLLOWUP_OWNER_NAME: ${FOLLOWUP_OWNER_NAME:-}
-      FOLLOWUP_DIR: /tmp/followups
+      FOLLOWUP_DIR: /data/followups
       TZ: ${TZ:-UTC}
     depends_on:
       asterisk:
@@ -140,12 +142,15 @@ services:
         condition: service_healthy
     volumes:
       - asterisk-spool:/var/spool/asterisk
+      - followups:/data/followups
 
 volumes:
   mysql-data:
   asterisk-voicemail:
   asterisk-spool:
   ollama-models:
+  # Follow-up pilot summaries (client answers): stays out of the repo and the host tree
+  followups:
 
 networks:
   # Private bridge for agent <-> ollama (the other services use host networking)
