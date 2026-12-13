@@ -1,0 +1,37 @@
+# CLAUDE.md
+
+Guidance for Claude Code sessions working on this repository.
+
+## How to work with the owner
+
+- Reply in **Spanish**, short and direct. Everything committed to the repo (code, comments, README, commit messages) is in **English**.
+- When a task is done: commit with the message the owner gives (or a short descriptive one) and **push to `main`** (the owner authorizes this for every task).
+- **No paid APIs and no keys**: everything must stay local and free (Piper, faster-whisper, Ollama...).
+- Keep the README up to date with every change (usage, configuration, Troubleshooting).
+- Test before committing, and say clearly what was tested for real and what was not.
+
+## Project
+
+Reproducible SIP lab in Docker (see README.md): Kamailio 5.6 (registrar/proxy, digest auth against MySQL 8) + Asterisk 20 (echo 600, IVR 700, voicemail *97, voice agent 800 Spanish / 801 Romanian) + voice agent (`agent/`: Piper TTS, faster-whisper STT, Ollama LLM, FastAGI server `agent_server.py`).
+The owner runs it on a ThinkPad (Ubuntu, CPU only) with `sudo docker compose up -d --build` and real softphones.
+
+## Testing in the cloud session
+
+- Docker is not available. Kamailio, Asterisk, MySQL, sox and SIPp can be installed with apt and run directly; validate configs with `kamailio -c -f kamailio/kamailio.cfg` (needs `KAMAILIO_DBURL`), `asterisk/check-config.sh`, `docker compose config -q`.
+- Use the cloud environment **voip-lab**: it allows Hugging Face, so Piper voices and Whisper models can be downloaded (`pip install piper-tts==1.3.0 faster-whisper==1.2.1` in a venv).
+- The Ollama registry is blocked: test the LLM part with a small fake server that implements `/api/tags`, `/api/pull` and `/api/chat`.
+- Quick agent checks: `python agent_server.py --selftest`, `python agent_server.py [--lang ro] --simulate "frase" ...`, `python call_me.py --selftest` (set `PIPER_DATA_DIR`, `WHISPER_DIR`, `ASTERISK_SPOOL`, `OLLAMA_URL`).
+
+## Gotchas already solved (do not reintroduce)
+
+- Kamailio: no `listen` lines (so `myself` matches the host IPs); route to Asterisk with `$fs = ASTERISK_SOCKET`, not `force_send_socket()`.
+- Asterisk rewrites the SDP `c=` to 127.0.0.1; Kamailio fixes it with `subst_body` (MEDIA_FIX). The PJSIP transport must bind `0.0.0.0:5080`, otherwise RTP binds to loopback (no audio).
+- `modules.conf` uses `autoload=no` with an explicit module list: add the modules you need.
+- faster-whisper: never let it decode files (PyAV breaks); decode with sox to 16 kHz float32 numpy (`load_audio_16k`).
+- AGI `RECORD FILE ... s=N`: silence only in whole seconds, and it is counted **from the start** of the recording (res_agi).
+
+## Known open issues (voice agent v3)
+
+1. With `s=1`, if the caller does not start talking within 1 s the turn is empty; two of them hang up the call. Fix: re-record without counting it as silence, up to ~8 s of waiting.
+2. Whisper sometimes takes 15 s on repetitions ("Nu, nu, nu..."): use temperature 0 without fallback.
+3. Romanian STT on 8 kHz is poor with `small`: try G.722 + `wav16` recording, `beam_size=5`, a Romanian `initial_prompt`.
