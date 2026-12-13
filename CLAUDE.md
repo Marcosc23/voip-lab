@@ -5,7 +5,7 @@ Guidance for Claude Code sessions working on this repository.
 ## How to work with the owner
 
 - Reply in **Spanish**, short and direct. Everything committed to the repo (code, comments, README, commit messages) is in **English**.
-- When a task is done: commit with the message the owner gives (or a short descriptive one) and **push to `main`** (the owner authorizes this for every task).
+- Git workflow: **never commit or push to `main`**. For every task: start a new branch from an up-to-date `main`, commit there (with the message the owner gives, or a short descriptive one), push the branch and open a pull request. The PR gets an external review, and it is merged **only with the owner's explicit OK** (the owner merges, or tells you to). Do not merge your own PR otherwise.
 - **No paid APIs and no keys**: everything must stay local and free (Piper, faster-whisper, Ollama...).
 - Keep the README up to date with every change (usage, configuration, Troubleshooting).
 - Test before committing, and say clearly what was tested for real and what was not.
