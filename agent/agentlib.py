@@ -30,6 +30,13 @@ VOICE = os.environ.get("PIPER_VOICE", "es_ES-davefx-medium")
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434").rstrip("/")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "gemma3:4b")
 OLLAMA_TIMEOUT = int(os.environ.get("OLLAMA_TIMEOUT", "120"))  # seconds per answer
+# How long Ollama keeps the model in RAM after a request: -1 = forever (no reload
+# on the next call), or a duration such as "30m". Loading gemma3:4b costs ~10 s.
+_keep_alive = os.environ.get("OLLAMA_KEEP_ALIVE", "-1").strip()
+OLLAMA_KEEP_ALIVE = int(_keep_alive) if re.fullmatch(r"-?\d+", _keep_alive) else _keep_alive
+
+# --- Voice agent persona (v3) -------------------------------------------------
+AGENT_NAME = os.environ.get("AGENT_NAME", "").strip() or "Nora"
 
 DAYS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
 MONTHS = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
@@ -65,7 +72,7 @@ COMMON_RULES = """- Responde siempre en español de España, aunque te hablen en
 - Tono natural y cercano, como una persona que habla por teléfono.
 - Solo texto plano: sin emojis, sin markdown, sin listas, sin asteriscos, sin comillas y sin títulos.
 - Escribe números y horas como se dicen en voz alta, por ejemplo las cinco y cuarto en lugar de 17:15.
-- Usa la fecha y la hora de arriba cuando importen: no digas que empieza la semana si no es lunes, ni buenos días si es de noche."""
+- Usa la fecha y la hora actuales (te las doy aquí) cuando importen: no digas que empieza la semana si no es lunes, ni buenos días si es de noche."""
 
 
 def message_system_prompt() -> str:
@@ -80,13 +87,15 @@ Reglas obligatorias:
 
 def conversation_system_prompt() -> str:
     """v3: phone conversation, turn by turn."""
-    return f"""Eres un asistente de voz amable que habla con una persona por teléfono.
-{date_context()}
+    # The date goes last: the rest of the prompt never changes, so Ollama can reuse
+    # it from its cache (filled by the warm-up at start) instead of re-reading it.
+    return f"""Te llamas {AGENT_NAME} y eres el asistente de voz del laboratorio; hablas con una persona por teléfono.
 Lo que dice la persona llega transcrito automáticamente y puede tener errores: si no tiene sentido, pide que lo repita.
 Reglas obligatorias:
 {COMMON_RULES}
 - Respuestas muy cortas: una o dos frases, como en una conversación real.
-- No digas que eres un modelo de lenguaje; eres el asistente de voz del laboratorio."""
+- Si te preguntan quién eres, di que eres {AGENT_NAME}, el asistente de voz del laboratorio; no digas que eres un modelo de lenguaje.
+{date_context()}"""
 
 
 # --- Ollama ------------------------------------------------------------------
@@ -142,21 +151,35 @@ def ensure_model() -> None:
 
 
 def chat(messages: list[dict], timeout: int = OLLAMA_TIMEOUT, max_tokens: int = 150) -> str:
-    """One /api/chat request; returns the raw answer text."""
+    """One /api/chat request; returns the answer text.
+
+    max_tokens (num_predict) caps the generation time. If the answer is cut by
+    that cap, the unfinished last sentence is dropped so the TTS never stops
+    mid-sentence."""
     payload = {
         "model": OLLAMA_MODEL,
         "messages": messages,
         "stream": False,
-        "keep_alive": "10m",
+        "keep_alive": OLLAMA_KEEP_ALIVE,
         "options": {"temperature": 0.7, "num_predict": max_tokens, "num_ctx": 2048},
     }
     try:
         with ollama_request("/api/chat", payload, timeout=timeout) as resp:
-            return json.load(resp).get("message", {}).get("content", "")
+            body = json.load(resp)
+            text = body.get("message", {}).get("content", "")
+            if body.get("done_reason") == "length":
+                text = drop_unfinished_sentence(text)
+            return text
     except (TimeoutError, socket.timeout):
         raise AgentError(f"Ollama did not answer within {timeout} s. On CPU the first "
                          "request also loads the model into RAM; try again or raise "
                          "OLLAMA_TIMEOUT (e.g. -e OLLAMA_TIMEOUT=300).") from None
+
+
+def drop_unfinished_sentence(text: str) -> str:
+    """'Hola. Mañana hará sol y' -> 'Hola.' (keeps the text if no sentence ended)."""
+    ends = [m.end() for m in re.finditer(r"[.!?…](?=\s|$)", text.strip())]
+    return text.strip()[:ends[-1]] if ends else text
 
 
 def clean_for_speech(text: str, max_sentences: int = 3) -> str:

@@ -177,29 +177,31 @@ A **turn-based phone conversation**, all local and free: call `800` and talk to 
 
 ```
 you speak ──► Asterisk Record() ──► faster-whisper ──► Ollama ──► Piper ──► Asterisk Playback ──► you hear
-               (ends after 2 s        (speech to text,   (gemma3:4b,  (text to
-                of silence, max 15 s)  Whisper "small")    keeps the    speech)
-                                                           history)
+               (ends after 1 s        (speech to text,   (gemma3:4b,  (text to
+                of silence, max 15 s)  Whisper "base")     keeps the    speech)
+                                                           history; a short filler
+                                                           phrase plays meanwhile)
 ```
 
 - Extension `800` runs `AGI(agi://127.0.0.1:4573/conversation)`. The **`agent-server`** service (same image as the agent, started by `docker compose up`) is a FastAGI server in Python that drives the call.
 - Greeting → you talk → the agent answers → you talk... The call ends when you say **"adiós"** (or "hasta luego", "chao", "eso es todo"...), after **2 silent turns** in a row ("¿Sigues ahí?" after the first one) or when you hang up. Press `#` to end your turn without waiting for the silence.
+- The agent is called **Nora** (`AGENT_NAME` in `.env`): it says so in the greeting and the system prompt.
 - The system prompt includes **today's date, weekday and time** (`TZ` in `.env`) and asks for very short, natural Spanish answers without emojis or markdown. The v2 `--prompt` mode uses the date and time too.
-- End of turn = **2 s of silence**: Asterisk's silence detection only accepts whole seconds, and 1 s cuts people off mid-sentence.
-- Speech to text: **faster-whisper `small`** (int8, CPU). It is clearly better than `base` in Spanish on 8 kHz phone audio, and the LLM dominates the latency anyway. For slower PCs: `docker compose build --build-arg WHISPER_MODEL=base agent-server`.
+- End of turn = **1 s of silence** (`RECORD_SILENCE_SECONDS`; Asterisk only accepts whole seconds). If it cuts you off mid-sentence, set it to 2.
+- Speech to text: **faster-whisper `base`** (int8, CPU), `WHISPER_MODEL` in `.env`.
 
 ### Usage
 
 ```bash
-sudo docker compose up -d --build        # first build downloads Whisper (~500 MB) and Piper
+sudo docker compose up -d --build        # first build downloads Whisper (base ~150 MB) and Piper
 sudo docker compose logs -f agent-server # watch the conversation
 ```
 
 Then call **`800`** from `1001` or `1002`. Every turn is logged (example; the times depend on your PC):
 
 ```
-[call 1797004864.0 from 1001][turn 1] heard: "¿Qué día es hoy?" (record 4.0s, stt 1.4s)
-[call 1797004864.0 from 1001][turn 1] reply: "Hoy es viernes, once de diciembre." (llm 5.2s, tts 0.4s, 2.3s audio; silence->reply 7.0s)
+[call 1797004864.0 from 1001][turn 1] heard: "¿Qué día es hoy?" (record 3.0s, stt 0.8s)
+[call 1797004864.0 from 1001][turn 1] reply: "Hoy es viernes, once de diciembre." (llm 2.9s, tts 0.3s, 2.3s audio; filler 1.2s + wait 2.0s; silence->filler 0.8s, silence->reply 4.0s)
 [call 1797004864.0 from 1001] caller said goodbye
 ```
 
@@ -209,19 +211,34 @@ Try the whole pipeline without a phone (Piper's voice plays the caller, converte
 sudo docker compose exec agent-server python agent_server.py --simulate "Hola, ¿qué día es hoy?" "Cuéntame un chiste corto" "Vale, adiós"
 ```
 
-### Expected latency (laptop CPU, no GPU)
+### Latency
 
-From the moment you stop talking until you hear the answer:
+Measured on a real PC (laptop CPU, no GPU) **before** the optimizations: silence 1.5-2 s, Whisper `small` ~1.9 s, Ollama `gemma3:4b` 2-6 s per turn and **12 s on the first turn** (model loading).
 
-| Step | Time (estimate) |
-|------|-----------------|
-| Silence detection (end of turn) | 2 s (fixed) |
-| Whisper `small` (a 3-5 s phrase) | 1-3 s (`base`: 0.5-1 s) |
-| Ollama `gemma3:4b` (short answer, with history) | 3-10 s; +10-20 s on the first call while the model loads |
-| Piper | 0.3-1 s |
-| **Total** | **about 7-15 s** |
+What the agent does now to answer sooner:
 
-These are estimates: the real numbers for your PC are in the logs (`stt`, `llm`, `tts`, `silence->reply`). RAM: Whisper `small` ~1 GB plus Ollama ~4-5 GB. To get faster: a lighter LLM (`OLLAMA_MODEL=qwen2.5:3b` in `.env`) or Whisper `base`.
+| Change | Effect |
+|--------|--------|
+| Ollama keeps the model in RAM forever (`keep_alive: -1`) and `agent-server` warms it up when it starts | the first turn no longer pays the ~10 s of loading |
+| Whisper `base` instead of `small` | ~2x faster (here 0.5 s instead of 1.2 s per phrase), a bit less accurate |
+| Answers capped at 60 tokens (`num_predict`); a sentence cut by the cap is dropped | shorter generation |
+| End of turn after 1 s of silence instead of 2 s | -1 s |
+| A filler phrase ("Mmm, déjame ver.", "Vale, un segundo."...) pre-rendered with Piper plays while the LLM and Piper work | you hear something ~1 s after you stop talking |
+| The system prompt's fixed part goes first and the date last | Ollama reuses the cached prompt |
+
+Expected now, from the end of your phrase: filler after **~1 s of silence + ~1 s of Whisper**, answer after **~4-8 s** with `gemma3:4b` (less with a smaller model). The real numbers are in the logs: `stt`, `llm`, `tts`, `silence->filler`, `silence->reply`.
+
+### Configuration (`.env`)
+
+| Variable | Default | What it does |
+|----------|---------|--------------|
+| `OLLAMA_MODEL` | `gemma3:4b` | LLM. **Faster alternatives:** `qwen2.5:1.5b` (~1 GB, about 2-3x faster, simpler Spanish) or `llama3.2:3b` (~2 GB, in between). Downloaded on first use. |
+| `OLLAMA_KEEP_ALIVE` | `-1` | how long Ollama keeps the model in RAM (`-1` = always; e.g. `30m` to free RAM) |
+| `WHISPER_MODEL` | `base` | `tiny`, `base` or `small` (more accurate, ~2x slower). Baked into the image: run `sudo docker compose build agent-server` after changing it. |
+| `AGENT_NAME` | `Nora` | the agent's name |
+| `RECORD_SILENCE_SECONDS` | `1` | seconds of silence that end your turn (whole seconds) |
+
+After changing `.env`: `sudo docker compose up -d agent-server`. RAM: Whisper `base` ~300 MB plus Ollama ~4-5 GB with `gemma3:4b` (~1.5 GB with `qwen2.5:1.5b`), kept loaded all the time.
 
 ## Security note
 

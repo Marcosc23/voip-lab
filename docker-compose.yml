@@ -66,6 +66,9 @@ services:
     networks: [llm]
     ports:
       - "127.0.0.1:11434:11434"
+    environment:
+      # Keep loaded models in RAM forever (the agent also asks for this per request)
+      OLLAMA_KEEP_ALIVE: "-1"
     volumes:
       - ollama-models:/root/.ollama
     healthcheck:
@@ -79,13 +82,18 @@ services:
   #   docker compose run --rm agent python call_me.py 1002 --prompt "Recuérdale..."   (v2)
   agent:
     image: voip-lab-agent
-    build: ./agent
+    build: &agent-build
+      context: ./agent
+      args:
+        # Whisper model baked into the image: change it in .env, then rebuild
+        WHISPER_MODEL: ${WHISPER_MODEL:-base}
     profiles: ["agent"]
     # Talks to Asterisk through the shared spool and to Ollama over "llm"
     networks: [llm]
     environment:
       OLLAMA_URL: http://ollama:11434
       OLLAMA_MODEL: ${OLLAMA_MODEL:-gemma3:4b}
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:--1}
       TZ: ${TZ:-UTC}
     depends_on:
       asterisk:
@@ -99,7 +107,7 @@ services:
   # Same image as "agent"; started by "docker compose up".
   agent-server:
     image: voip-lab-agent
-    build: ./agent
+    build: *agent-build
     container_name: voip-lab-agent-server
     command: ["python", "-u", "agent_server.py"]
     # Asterisk (host network) connects to 127.0.0.1:4573; Ollama is on 127.0.0.1:11434
@@ -109,6 +117,10 @@ services:
       AGI_LISTEN: 127.0.0.1:4573
       OLLAMA_URL: http://127.0.0.1:11434
       OLLAMA_MODEL: ${OLLAMA_MODEL:-gemma3:4b}
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:--1}
+      WHISPER_MODEL: ${WHISPER_MODEL:-base}
+      AGENT_NAME: ${AGENT_NAME:-Nora}
+      RECORD_SILENCE_SECONDS: ${RECORD_SILENCE_SECONDS:-1}
       TZ: ${TZ:-UTC}
     depends_on:
       asterisk:

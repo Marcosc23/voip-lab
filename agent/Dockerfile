@@ -19,7 +19,7 @@ RUN python -m piper.download_voices --download-dir "$PIPER_DATA_DIR" "$PIPER_VOI
  && test -f "$PIPER_DATA_DIR/$PIPER_VOICE.onnx"
 
 # Whisper model for speech-to-text, downloaded at build time (CPU, int8)
-ARG WHISPER_MODEL=small
+ARG WHISPER_MODEL=base
 ENV WHISPER_MODEL=${WHISPER_MODEL} \
     WHISPER_DIR=/opt/whisper \
     HF_HUB_OFFLINE=1

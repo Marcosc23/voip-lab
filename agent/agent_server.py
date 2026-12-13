@@ -3,10 +3,14 @@
 
 Asterisk extension 800 runs AGI(agi://127.0.0.1:4573/conversation). For each call:
 
-    greeting -> [ RECORD FILE (stops after 2 s of silence, max 15 s)
+    greeting -> [ RECORD FILE (stops after 1 s of silence, max 15 s)
                   -> faster-whisper (STT, CPU)
-                  -> Ollama (LLM, with the conversation history)
-                  -> Piper (TTS) -> STREAM FILE ]  ... repeat
+                  -> Ollama (LLM, with the conversation history) + Piper (TTS),
+                     in a worker thread while a short filler phrase plays
+                  -> STREAM FILE ]  ... repeat
+
+Latency: the LLM stays loaded in Ollama (keep_alive -1) and is warmed up when the
+server starts, Whisper 'base' is the default and answers are capped at a few tokens.
 
 The call ends when the caller says goodbye ("adiós", "hasta luego"...), after two
 silent turns in a row, or when the caller hangs up. Every turn is logged with
@@ -20,6 +24,7 @@ import argparse
 import array
 import functools
 import os
+import random
 import re
 import shutil
 import socketserver
@@ -33,30 +38,38 @@ import wave
 from pathlib import Path
 
 import agentlib
-from agentlib import (OLLAMA_MODEL, WORK, AgentError, check_asterisk_wav, clean_for_speech,
+from agentlib import (AGENT_NAME, OLLAMA_KEEP_ALIVE, OLLAMA_MODEL, WORK, AgentError, check_asterisk_wav, clean_for_speech,
                       conversation_system_prompt, ensure_model, give_to_asterisk, log,
                       to_asterisk_wav)
 
 AGI_LISTEN = os.environ.get("AGI_LISTEN", "127.0.0.1:4573")
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "small")
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "").strip() or "base"   # tiny|base|small
 WHISPER_DIR = os.environ.get("WHISPER_DIR", "/opt/whisper")
 WHISPER_THREADS = int(os.environ.get("WHISPER_THREADS", "0"))     # 0 = all cores
 LLM_TIMEOUT = int(os.environ.get("CONVERSATION_LLM_TIMEOUT", "60"))
+# Answers are one or two short sentences (~25-40 Spanish words): a low cap keeps
+# generation short; an answer cut by the cap loses its unfinished last sentence.
+LLM_MAX_TOKENS = int(os.environ.get("CONVERSATION_MAX_TOKENS", "60"))
 
-RECORD_MAX_MS = 15000      # longest user turn
-SILENCE_S = 2              # end of turn after this much silence (Asterisk: whole seconds)
+# End of turn after this much silence. Asterisk's RECORD FILE only takes whole
+# seconds, so 1 is the minimum.
+RECORD_SILENCE_S = max(1, int(os.environ.get("RECORD_SILENCE_SECONDS", "1")))
+RECORD_MAX_MS = 1000 * int(os.environ.get("RECORD_MAX_SECONDS", "15"))   # longest user turn
+FILLER_DELAY_S = 0.3       # no filler if the reply is ready within this time
 MAX_SILENT_TURNS = 2       # this many silent turns in a row -> goodbye
 MAX_TURNS = 20
 HISTORY_MESSAGES = 12      # user/assistant messages kept (plus the system prompt)
 SILENCE_RMS = 200          # below this RMS (16-bit) a recording counts as silence
 
 PROMPTS = {  # fixed phrases, rendered once at startup (no LLM latency)
-    "greeting": "Hola, soy el asistente de voz del laboratorio. ¿En qué te puedo ayudar?",
+    "greeting": f"Hola, soy {AGENT_NAME}, el asistente de voz del laboratorio. ¿En qué te puedo ayudar?",
     "still_there": "¿Sigues ahí? Te escucho.",
     "goodbye": "Hasta luego, que vaya bien.",
     "repeat": "Perdona, no te he entendido. ¿Me lo repites?",
     "error": "Lo siento, ahora mismo no puedo responder. Inténtalo un poco más tarde. Hasta luego.",
 }
+# Played while the LLM thinks, so the caller hears something right away.
+FILLERS = ["Mmm, déjame ver.", "Vale, un segundo.", "A ver...", "Mmm, vale."]
 GOODBYE_RE = re.compile(
     r"\b(adios|hasta luego|hasta pronto|hasta manana|hasta otra|chao|chau|nos vemos|"
     r"cuelga|puedes colgar|eso es todo|bye|buenas noches)\b")
@@ -178,8 +191,46 @@ class AGI:
         self.cmd(f'STREAM FILE {wav.with_suffix("")} ""')
 
     def record(self, base: Path) -> None:
-        # format wav (8 kHz), "#" ends the turn too, offset 0, stop after SILENCE_S of silence
-        self.cmd(f"RECORD FILE {base} wav # {RECORD_MAX_MS} 0 s={SILENCE_S}")
+        # format wav (8 kHz), "#" ends the turn too, offset 0, stop after N s of silence
+        self.cmd(f"RECORD FILE {base} wav # {RECORD_MAX_MS} 0 s={RECORD_SILENCE_S}")
+
+
+# --- LLM + TTS of one turn (runs while the filler plays) ---------------------
+def llm_reply(messages: list[dict]) -> str:
+    return clean_for_speech(agentlib.chat(messages, timeout=LLM_TIMEOUT, max_tokens=LLM_MAX_TOKENS),
+                            max_sentences=2)
+
+
+class ReplyWorker(threading.Thread):
+    """Ollama answer + Piper rendering in the background; result in .answer/.error."""
+
+    def __init__(self, messages: list[dict], dst: Path):
+        super().__init__(daemon=True)
+        self.messages, self.dst = list(messages), dst
+        self.answer, self.error = "", None
+        self.t_llm = self.t_tts = 0.0
+
+    def run(self):
+        try:
+            t = time.time()
+            self.answer = llm_reply(self.messages)
+            self.t_llm = time.time() - t
+            if self.answer:
+                t = time.time()
+                tts_to(self.answer, self.dst)
+                self.t_tts = time.time() - t
+        except Exception as e:  # noqa: BLE001 - reported by the call thread
+            self.error = e
+
+
+_last_filler = threading.local()
+
+
+def pick_filler() -> Path:
+    """A random filler, not the same as the previous one in this call."""
+    choices = [i for i in range(len(FILLERS)) if i != getattr(_last_filler, "i", None)]
+    _last_filler.i = random.choice(choices)
+    return PROMPT_DIR / f"filler-{_last_filler.i}.wav"
 
 
 # --- One call ----------------------------------------------------------------
@@ -194,7 +245,7 @@ def conversation(agi: AGI) -> None:
 
     messages = [{"role": "system", "content": conversation_system_prompt()},
                 {"role": "assistant", "content": PROMPTS["greeting"]}]
-    silent_turns, call_start = 0, time.time()
+    silent_turns, call_start, worker = 0, time.time(), None
     try:
         agi.cmd("ANSWER")
         agi.play(PROMPT_DIR / "greeting.wav")
@@ -227,25 +278,36 @@ def conversation(agi: AGI) -> None:
                 log(f"{tag} caller said goodbye")
                 break
 
+            # LLM + TTS in the background; meanwhile a filler phrase covers the wait
             t2 = time.time()
             messages.append({"role": "user", "content": text})
-            answer = clean_for_speech(agentlib.chat(messages, timeout=LLM_TIMEOUT, max_tokens=100),
-                                      max_sentences=2)
-            t_llm = time.time() - t2
+            reply = workdir / f"agent-{turn}.wav"
+            worker = ReplyWorker(messages, reply)
+            worker.start()
+            t_filler = 0.0
+            worker.join(FILLER_DELAY_S)
+            if worker.is_alive():
+                t = time.time()
+                agi.play(pick_filler())
+                t_filler = time.time() - t
+            t = time.time()
+            worker.join()
+            t_wait = time.time() - t
+            t_ready = time.time() - t2
+            if worker.error:
+                raise worker.error
+            answer = worker.answer
             if not answer:
                 agi.play(PROMPT_DIR / "repeat.wav")
                 messages.pop()
-                log(f"{tag}[turn {turn}] empty LLM answer ({t_llm:.1f}s): asked to repeat")
+                log(f"{tag}[turn {turn}] empty LLM answer ({worker.t_llm:.1f}s): asked to repeat")
                 continue
             messages.append({"role": "assistant", "content": answer})
             messages[1:] = messages[1:][-HISTORY_MESSAGES:]
-
-            t3 = time.time()
-            reply = workdir / f"agent-{turn}.wav"
-            tts_to(answer, reply)
-            t_tts = time.time() - t3
-            log(f"{tag}[turn {turn}] reply: \"{answer}\" (llm {t_llm:.1f}s, tts {t_tts:.1f}s, "
-                f"{check_asterisk_wav(reply):.1f}s audio; silence->reply {t_stt + t_llm + t_tts:.1f}s)")
+            log(f"{tag}[turn {turn}] reply: \"{answer}\" (llm {worker.t_llm:.1f}s, "
+                f"tts {worker.t_tts:.1f}s, {check_asterisk_wav(reply):.1f}s audio; "
+                f"filler {t_filler:.1f}s + wait {t_wait:.1f}s; "
+                f"silence->filler {t_stt:.1f}s, silence->reply {t_stt + t_ready:.1f}s)")
             agi.play(reply)
         else:
             agi.play(PROMPT_DIR / "goodbye.wav")
@@ -261,6 +323,8 @@ def conversation(agi: AGI) -> None:
         except (Hangup, AgentError):
             pass
     finally:
+        if worker is not None and worker.is_alive():   # hung up during the filler
+            worker.join(LLM_TIMEOUT + 10)
         shutil.rmtree(workdir, ignore_errors=True)
         log(f"{tag} ended after {time.time() - call_start:.0f}s")
 
@@ -289,16 +353,34 @@ def render_prompts() -> None:
         give_to_asterisk(d)
     for name, text in PROMPTS.items():
         tts_to(text, PROMPT_DIR / f"{name}.wav")
+    for i, text in enumerate(FILLERS):
+        tts_to(text, PROMPT_DIR / f"filler-{i}.wav")
 
 
 def warm_up() -> None:
-    """Load the models before the first call; download the LLM if needed."""
+    """Before the first call: load Whisper (+ its VAD), download the LLM if needed
+    and load it into Ollama's RAM, where keep_alive keeps it. Without this the
+    first turn of the first call pays ~10 s of model loading."""
     t = time.time()
-    whisper_model()
-    log(f"[agent-server] Whisper '{WHISPER_MODEL}' loaded in {time.time() - t:.1f}s")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp, "warm.wav")
+            phone_audio("Hola.", wav)
+            transcribe(wav)
+        log(f"[agent-server] Whisper '{WHISPER_MODEL}' loaded and warmed up in {time.time() - t:.1f}s")
+    except Exception as e:  # noqa: BLE001
+        log(f"[agent-server] WARNING: Whisper '{WHISPER_MODEL}' failed to load ({e}). If you "
+            "changed WHISPER_MODEL, rebuild the image: docker compose build agent-server")
     try:
         ensure_model()
-        log(f"[agent-server] Ollama model {OLLAMA_MODEL} ready")
+        t = time.time()
+        # Same system prompt as a real call: Ollama also caches its tokens
+        agentlib.chat([{"role": "system", "content": conversation_system_prompt()},
+                       {"role": "assistant", "content": PROMPTS["greeting"]},
+                       {"role": "user", "content": "Hola"}],
+                      timeout=max(LLM_TIMEOUT, 300), max_tokens=1)
+        log(f"[agent-server] Ollama model {OLLAMA_MODEL} loaded in {time.time() - t:.1f}s "
+            f"(keep_alive {OLLAMA_KEEP_ALIVE}: it stays in RAM)")
     except AgentError as e:
         log(f"[agent-server] WARNING: {e} (calls will fail until Ollama is ready)")
 
@@ -307,7 +389,8 @@ def serve() -> int:
     host, port = AGI_LISTEN.rsplit(":", 1)
     t = time.time()
     render_prompts()
-    log(f"[agent-server] Phrases rendered with Piper in {time.time() - t:.1f}s")
+    log(f"[agent-server] {AGENT_NAME}: phrases rendered with Piper in {time.time() - t:.1f}s "
+        f"(Whisper {WHISPER_MODEL}, LLM {OLLAMA_MODEL}, end of turn after {RECORD_SILENCE_S}s of silence)")
     server = Server((host, int(port)), Handler)
     threading.Thread(target=warm_up, daemon=True).start()
     log(f"[agent-server] FastAGI listening on {AGI_LISTEN} (call extension 800)")
@@ -357,7 +440,7 @@ def simulate(phrases: list[str]) -> int:
                     break
                 messages.append({"role": "user", "content": text})
                 t2 = time.time()
-                answer = clean_for_speech(agentlib.chat(messages, timeout=LLM_TIMEOUT, max_tokens=100), 2)
+                answer = llm_reply(messages)
                 t_llm = time.time() - t2
                 messages.append({"role": "assistant", "content": answer})
                 t3 = time.time(); reply = Path(tmp, f"agent-{i}.wav")
