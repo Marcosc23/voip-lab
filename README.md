@@ -293,26 +293,26 @@ Also: an empty answer → "Mai sunteți acolo?" (two in a row end the call); a g
 
 ### Run the simulation
 
-The distributor's name is not in the repo: set it in `.env` (`FOLLOWUP_OWNER_NAME="First Last"`), or pass `--owner`. Text mode needs only Python 3 (no Piper, no Whisper), so the simplest is to run it on the host:
+The distributor's name is not in the repo: export `FOLLOWUP_OWNER_NAME` with the real name (or keep it in `.env`), or pass `--owner`. The `.env.example` placeholder `"First Last"` (and an empty name) is refused with an error that names the variable to change. Text mode needs only Python 3 (no Piper, no Whisper), so the simplest is to run it on the host:
 
 ```bash
 cd agent
-FOLLOWUP_OWNER_NAME="First Last" TZ=Europe/Bucharest OLLAMA_URL=http://127.0.0.1:11434 python3 agent_server.py --followup "Client-01"
+FOLLOWUP_OWNER_NAME="Ana Pop" TZ=Europe/Bucharest OLLAMA_URL=http://127.0.0.1:11434 python3 agent_server.py --followup "Client-01"
 ```
 
 You see the assistant's lines and type the client's answers at `client>` (Ctrl-D = the client hangs up):
 
 ```
-agent: Bună ziua! Sunt asistentul virtual al doamnei First Last. Vă sun pentru apelul săptămânal de urmărire. Aveți două minute?
+agent: Bună ziua! Sunt asistentul virtual al doamnei Ana Pop. Vă sun pentru apelul săptămânal de urmărire. Aveți două minute?
 client> Da, spuneți
 agent: Cum v-a mers săptămâna aceasta cu planul?
 client> Bine, am slăbit un kilogram. E sănătos să beau două shake-uri pe zi?
-agent: Pentru întrebări de sănătate nu vă pot da sfaturi. Este o întrebare pentru First, i-o transmit eu.
+agent: Pentru întrebări de sănătate nu vă pot da sfaturi. Este o întrebare pentru Ana, i-o transmit eu.
 agent: Vă mai ajunge produsul sau aveți nevoie să comandați ceva?
 client> Nu mai am ceai, aș vrea să comand
-agent: Doriți să vă sune First ca să discutați?
+agent: Doriți să vă sune Ana ca să discutați?
 client> Nu, mulțumesc
-agent: Vă mulțumesc mult! First va primi un rezumat al discuției. O zi bună, la revedere!
+agent: Vă mulțumesc mult! Ana va primi un rezumat al discuției. O zi bună, la revedere!
 
 # Apel de urmărire: Client-01
 - **Cum merge:** bine (Bine, am slăbit un kilogram. ...)
@@ -324,7 +324,9 @@ agent: Vă mulțumesc mult! First va primi un rezumat al discuției. O zi bună,
 [followup] summary saved to .../private/followups/2026-12-13_2211_client-01.md (and ...json)
 ```
 
-Options: `--answers "Da" "Bine" "Mai am" "Nu"` instead of typing; `--no-llm` for the rule-based summary only (without `--no-llm`, if Ollama is not reachable it says so and falls back to the rules). In Docker: `sudo docker compose exec agent-server python agent_server.py --followup "Client-01"` (reads `FOLLOWUP_OWNER_NAME` from `.env`, after `sudo docker compose up -d agent-server`; the files in `./private` are then owned by root: `sudo cat`).
+Options: `--answers "Da" "Bine" "Mai am" "Nu"` instead of typing; `--no-llm` for the rule-based summary only (without `--no-llm`, if Ollama is not reachable it says so and falls back to the rules).
+
+**For now the pilot's summaries are generated locally, outside Docker** (the command above, in `agent/`). The voice/FastAGI path is not wired to this mode yet, so `docker-compose.yml` mounts no host folder for it: inside the `agent-server` container `--followup` would write to `/tmp/followups`, which is lost when the container is recreated.
 
 Tests (no Ollama, no audio; fictitious names only):
 
@@ -368,9 +370,9 @@ Asterisk's `RECORD FILE ... s=1` counts the silence from the start of the record
 
 Whisper's default temperature fallback re-decoded repetitive text several times. Fixed with temperature 0, no fallback, and a token cap proportional to the length of the recording. `stt` in the log should stay at ~0.5 s (`base`) / ~1.5 s (`small`).
 
-### Follow-up pilot: "set the distributor's name: FOLLOWUP_OWNER_NAME"
+### Follow-up pilot: "FOLLOWUP_OWNER_NAME is not set" or "is still the .env.example placeholder"
 
-The name is kept out of the repo on purpose. Put `FOLLOWUP_OWNER_NAME="First Last"` in `.env` (Docker reads it), export it in the shell when running `agent_server.py --followup` on the host, or pass `--owner "First Last"`.
+The name is kept out of the repo on purpose, and the example value `"First Last"` is refused so the assistant never introduces itself with it. Export the distributor's real name before running `agent_server.py --followup` (e.g. `export FOLLOWUP_OWNER_NAME="Ana Pop"`, a fictitious example), or pass `--owner "Ana Pop"`.
 
 ### Voice agent: Romanian is badly transcribed
 
@@ -403,7 +405,7 @@ If it is still not good enough with G.722, `WHISPER_MODEL_RO=medium` is more acc
 ```
 .
 ├── .env.example              # Copy to .env: MySQL credentials, SIP test passwords, timezone, pilot name
-├── private/                  # git-ignored: follow-up summaries (real client data)
+├── private/                  # git-ignored: follow-up summaries, created by the local simulation (real client data)
 ├── docker-compose.yml        # MySQL 8 + Kamailio + Asterisk (host networking) + Ollama + agent-server + agent (on demand)
 ├── agent/
 │   ├── Dockerfile            # Python + Piper + faster-whisper + models, checked at build time

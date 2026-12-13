@@ -140,12 +140,21 @@ def is_health(text: str) -> bool:
     return bool(HEALTH_RE.search(plain_text(text)))
 
 
+# The example name in .env.example: the agent must never introduce itself with it.
+PLACEHOLDER_NAME = "First Last"
+
+
 def owner_names(full: str | None = None) -> tuple[str, str]:
-    """(full name, first name) of the distributor, from FOLLOWUP_OWNER_NAME."""
-    full = (full if full is not None else os.environ.get("FOLLOWUP_OWNER_NAME", "")).strip()
+    """(full name, first name) of the distributor, from FOLLOWUP_OWNER_NAME.
+    Stops with a clear error if it is empty or still the .env.example placeholder."""
+    full = (full if full is not None else os.environ.get("FOLLOWUP_OWNER_NAME", "")).strip().strip("\"'").strip()
     if not full:
-        raise agentlib.AgentError("set the distributor's name: FOLLOWUP_OWNER_NAME in .env "
-                                  "(or --owner \"First Last\")")
+        raise agentlib.AgentError("FOLLOWUP_OWNER_NAME is not set: put the distributor's real "
+                                  "name in .env or export it (or pass --owner)")
+    if re.sub(r"[^a-z]", "", full.lower()) == re.sub(r"[^a-z]", "", PLACEHOLDER_NAME.lower()):
+        raise agentlib.AgentError(f"FOLLOWUP_OWNER_NAME is still the .env.example placeholder "
+                                  f"\"{PLACEHOLDER_NAME}\": change it to the distributor's real name "
+                                  "(or pass --owner)")
     return full, full.split()[0]
 
 

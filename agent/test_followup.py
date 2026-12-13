@@ -70,9 +70,27 @@ class Script(unittest.TestCase):
         self.assertEqual(call.result()["wants_call"], "no")
 
     def test_owner_name_is_required(self):
-        with mock.patch.dict(os.environ, {"FOLLOWUP_OWNER_NAME": ""}):
-            with self.assertRaises(agentlib.AgentError):
-                FollowUp("x")
+        for value in ("", "   ", '""'):
+            with mock.patch.dict(os.environ, {"FOLLOWUP_OWNER_NAME": value}):
+                with self.assertRaisesRegex(agentlib.AgentError, "FOLLOWUP_OWNER_NAME is not set"):
+                    FollowUp("x")
+
+    def test_placeholder_name_is_refused(self):
+        for value in ("First Last", "first last", "FIRST  LAST", ' "First Last" ', "First_Last", "first-last"):
+            with mock.patch.dict(os.environ, {"FOLLOWUP_OWNER_NAME": value}):
+                with self.assertRaisesRegex(agentlib.AgentError, "FOLLOWUP_OWNER_NAME is still the "
+                                                                 ".env.example placeholder"):
+                    FollowUp("x")
+            with self.assertRaises(agentlib.AgentError):     # --owner too
+                FollowUp("x", value)
+
+    def test_real_name_is_accepted(self):
+        with mock.patch.dict(os.environ, {"FOLLOWUP_OWNER_NAME": "Ana Pop"}):
+            call = FollowUp("x")
+        self.assertEqual((call.full, call.first), ("Ana Pop", "Ana"))
+        self.assertIn("doamnei Ana Pop", call.start()[0])
+        self.assertEqual(followup.owner_names(' "Ioana Ștefănescu" '), ("Ioana Ștefănescu", "Ioana"))
+        self.assertEqual(followup.owner_names("Firstly Lastman"), ("Firstly Lastman", "Firstly"))
 
 
 class Limits(unittest.TestCase):

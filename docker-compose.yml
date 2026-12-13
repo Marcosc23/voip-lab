@@ -128,9 +128,10 @@ services:
       WHISPER_BEAM_SIZE_RO: ${WHISPER_BEAM_SIZE_RO:-5}
       WHISPER_PROMPT: ${WHISPER_PROMPT:-}
       WHISPER_PROMPT_RO: ${WHISPER_PROMPT_RO:-}
-      # Follow-up pilot (text simulation only): distributor's name, summaries folder
+      # Follow-up pilot: not wired to the phone yet; its summaries are generated
+      # locally, outside Docker (see README). Internal path only, no host mount.
       FOLLOWUP_OWNER_NAME: ${FOLLOWUP_OWNER_NAME:-}
-      FOLLOWUP_DIR: /private/followups
+      FOLLOWUP_DIR: /tmp/followups
       TZ: ${TZ:-UTC}
     depends_on:
       asterisk:
@@ -139,8 +140,6 @@ services:
         condition: service_healthy
     volumes:
       - asterisk-spool:/var/spool/asterisk
-      # Follow-up summaries: ./private on the host (git-ignored, real client data)
-      - ./private:/private
 
 volumes:
   mysql-data:
