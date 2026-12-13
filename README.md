@@ -265,8 +265,80 @@ Expected now, from the end of your phrase: filler after **~1 s of silence + ~1 s
 | `SPEECH_WAIT_SECONDS` | `8` | how long the agent waits for you to start talking before the turn counts as silent |
 | `WHISPER_BEAM_SIZE` / `WHISPER_BEAM_SIZE_RO` | `1` / `5` | Whisper beam size for Spanish / Romanian (1 = greedy, fastest) |
 | `WHISPER_PROMPT_RO` | a short Romanian phrase | Whisper initial prompt for Romanian (`WHISPER_PROMPT` for Spanish, empty by default) |
+| `FOLLOWUP_OWNER_NAME` | (none) | follow-up pilot: the distributor's full name (required for `--followup`); see [Follow-up call pilot](#follow-up-call-pilot-simulation-only) |
 
 After changing `.env`: `sudo docker compose up -d agent-server`. RAM: Whisper `base` ~300 MB plus Ollama ~4-5 GB with `gemma3:4b` (~1.5 GB with `qwen2.5:1.5b`), kept loaded all the time.
+
+## Follow-up call pilot (simulation only)
+
+A pilot for a distributor (of nutrition products) who follows up their clients every week by phone or WhatsApp. An assistant calls the client, asks **four short questions in Romanian** and writes a structured summary, so the distributor only calls in person the clients who need it. **For now it is only a text simulation**: no calls, no SIP trunk, nothing paid. Code: `agent/followup.py` (engine), `agent_server.py --followup` (simulation).
+
+The script (formal register, *dumneavoastră*), always the same fixed phrases:
+
+1. Intro: "Bună ziua! Sunt asistentul virtual al doamnei *&lt;name&gt;*. Vă sun pentru apelul săptămânal de urmărire. Aveți două minute?" No → "Nicio problemă, vă mulțumesc! O zi bună și la revedere." and the call ends (an unclear answer is asked again once).
+2. "Cum v-a mers săptămâna aceasta cu planul?"
+3. "Vă mai ajunge produsul sau aveți nevoie să comandați ceva?"
+4. "Doriți să vă sune *&lt;first name&gt;* ca să discutați?" (asked again once if the answer is unclear)
+5. Closing: "Vă mulțumesc mult! *&lt;first name&gt;* va primi un rezumat al discuției. O zi bună, la revedere!"
+
+Also: an empty answer → "Mai sunteți acolo?" (two in a row end the call); a goodbye ("la revedere", "pa"...) ends the call and keeps the answers given so far.
+
+**Limits.** The assistant does follow-up, reminders and restocking only: **no health advice, diagnoses, concrete diets or promised results**. This holds by design:
+
+- Everything the assistant says is a fixed phrase: the LLM never talks to the client.
+- Health questions or remarks (medicines, illnesses, pain, pregnancy, "is it healthy...", diets...) are detected; the assistant says "Pentru întrebări de sănătate nu vă pot da sfaturi. Este o întrebare pentru *&lt;first name&gt;*, i-o transmit eu." and goes on with the script. The summary lists them and marks the client **to call**.
+- The LLM (Ollama, optional) only condenses the answers for the summary. Its system prompt repeats the limits, and its text is thrown away (rule-based summary instead) if it contains advice or promises (`recomand`, `ar trebui`, `dietă`, `garantat`...), is too long or is not valid JSON. It never decides the yes/no fields.
+
+**Summary**, in Romanian, saved as Markdown + JSON in **`private/followups/`** (git-ignored, folder `0700`, files `0600`; `FOLLOWUP_DIR` to change it): client (the name or id you pass), date and time (`TZ`), duration, outcome, how it goes (good / not so good / unclear, with the client's words), needs product (yes/no/unclear and what), wants a call, health questions, **what to do** (call or not, and why: asked for a call, health question, bad week, unclear answer, call cut) and the whole conversation. **Never commit real client data**: use ids such as `Client-01` in tests.
+
+### Run the simulation
+
+The distributor's name is not in the repo: set it in `.env` (`FOLLOWUP_OWNER_NAME="First Last"`), or pass `--owner`. Text mode needs only Python 3 (no Piper, no Whisper), so the simplest is to run it on the host:
+
+```bash
+cd agent
+FOLLOWUP_OWNER_NAME="First Last" TZ=Europe/Bucharest OLLAMA_URL=http://127.0.0.1:11434 python3 agent_server.py --followup "Client-01"
+```
+
+You see the assistant's lines and type the client's answers at `client>` (Ctrl-D = the client hangs up):
+
+```
+agent: Bună ziua! Sunt asistentul virtual al doamnei First Last. Vă sun pentru apelul săptămânal de urmărire. Aveți două minute?
+client> Da, spuneți
+agent: Cum v-a mers săptămâna aceasta cu planul?
+client> Bine, am slăbit un kilogram. E sănătos să beau două shake-uri pe zi?
+agent: Pentru întrebări de sănătate nu vă pot da sfaturi. Este o întrebare pentru First, i-o transmit eu.
+agent: Vă mai ajunge produsul sau aveți nevoie să comandați ceva?
+client> Nu mai am ceai, aș vrea să comand
+agent: Doriți să vă sune First ca să discutați?
+client> Nu, mulțumesc
+agent: Vă mulțumesc mult! First va primi un rezumat al discuției. O zi bună, la revedere!
+
+# Apel de urmărire: Client-01
+- **Cum merge:** bine (Bine, am slăbit un kilogram. ...)
+- **Are nevoie de produs:** da: Nu mai am ceai, aș vrea să comand
+- **Vrea să fie sunat(ă):** nu
+- **Întrebări de sănătate (de discutat personal):** ...
+- **De făcut:** **DE SUNAT** (are întrebări de sănătate)
+...
+[followup] summary saved to .../private/followups/2026-12-13_2211_client-01.md (and ...json)
+```
+
+Options: `--answers "Da" "Bine" "Mai am" "Nu"` instead of typing; `--no-llm` for the rule-based summary only (without `--no-llm`, if Ollama is not reachable it says so and falls back to the rules). In Docker: `sudo docker compose exec agent-server python agent_server.py --followup "Client-01"` (reads `FOLLOWUP_OWNER_NAME` from `.env`, after `sudo docker compose up -d agent-server`; the files in `./private` are then owned by root: `sudo cat`).
+
+Tests (no Ollama, no audio; fictitious names only):
+
+```bash
+cd agent && python3 -m unittest test_followup -v
+```
+
+### What is missing for real calls
+
+- **Phone path**: drive `FollowUp` from the FastAGI server (as `conversation` does for 800/801: Piper for the fixed phrases, Whisper `small` for Romanian) and start the call with a call file, as `call_me.py` does. Then test it on the lab's own softphones first.
+- **SIP trunk** to reach real phone numbers (a provider account, outbound route in Asterisk, caller ID): not set up, and it has a cost.
+- **Consent**: each client must agree beforehand to receive automated calls and to have their answers summarized (GDPR in Romania/EU: tell them what is stored, for how long, and how to opt out). The intro already says it is a virtual assistant.
+- **Calling hours and retries**: only on reasonable days and hours in the client's time zone, a limit of attempts, and a do-not-call list.
+- **Client list**: kept outside the repo, like the summaries (`private/`).
 
 ## Security note
 
@@ -295,6 +367,10 @@ Asterisk's `RECORD FILE ... s=1` counts the silence from the start of the record
 ### Voice agent: very slow answer (10-30 s) after a repetitive phrase ("Nu, nu, nu...")
 
 Whisper's default temperature fallback re-decoded repetitive text several times. Fixed with temperature 0, no fallback, and a token cap proportional to the length of the recording. `stt` in the log should stay at ~0.5 s (`base`) / ~1.5 s (`small`).
+
+### Follow-up pilot: "set the distributor's name: FOLLOWUP_OWNER_NAME"
+
+The name is kept out of the repo on purpose. Put `FOLLOWUP_OWNER_NAME="First Last"` in `.env` (Docker reads it), export it in the shell when running `agent_server.py --followup` on the host, or pass `--owner "First Last"`.
 
 ### Voice agent: Romanian is badly transcribed
 
@@ -326,12 +402,15 @@ If it is still not good enough with G.722, `WHISPER_MODEL_RO=medium` is more acc
 
 ```
 .
-├── .env.example              # Copy to .env: MySQL credentials, SIP test passwords, timezone
+├── .env.example              # Copy to .env: MySQL credentials, SIP test passwords, timezone, pilot name
+├── private/                  # git-ignored: follow-up summaries (real client data)
 ├── docker-compose.yml        # MySQL 8 + Kamailio + Asterisk (host networking) + Ollama + agent-server + agent (on demand)
 ├── agent/
 │   ├── Dockerfile            # Python + Piper + faster-whisper + models, checked at build time
 │   ├── agentlib.py           # Shared: Ollama client, prompts with date/time, Piper, sox, spool
 │   ├── agent_server.py       # Voice agent v3: FastAGI conversation server (800 Spanish, 801 Romanian)
+│   ├── followup.py           # Follow-up call pilot: fixed Romanian script, limits, summary (--followup)
+│   ├── test_followup.py      # Tests of the follow-up pilot (python3 -m unittest test_followup)
 │   └── call_me.py            # Voice agent: call a user and say a message (v1) or an LLM-written one (v2)
 ├── asterisk/
 │   ├── Dockerfile            # Ubuntu 24.04 + Asterisk 20, config validated at build time

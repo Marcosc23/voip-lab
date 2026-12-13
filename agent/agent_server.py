@@ -21,6 +21,7 @@ what Whisper heard, what the LLM answered and how long each step took.
     python agent_server.py                      # run the FastAGI server
     python agent_server.py --selftest           # Piper -> 8 kHz -> Whisper (build check)
     python agent_server.py --simulate "Hola" "¿Qué día es hoy?"   # full turns, no phone
+    python agent_server.py --followup CLIENT-01  # follow-up pilot (followup.py), typed answers
 """
 import argparse
 import array
@@ -590,6 +591,51 @@ def simulate(phrases: list[str], lang: str = "es") -> int:
     return 0
 
 
+def simulate_followup(client: str, answers: list[str] | None, owner: str | None,
+                      use_llm: bool) -> int:
+    """Follow-up pilot by text (no phone, no audio): the agent's lines are printed,
+    the client's answers are typed (or given with --answers). At the end the
+    summary is printed and saved in the private folder (followup.FOLLOWUP_DIR)."""
+    import followup  # imports this module: keep it out of the FastAGI server's start-up
+
+    try:
+        call = followup.FollowUp(client, owner)
+        if use_llm:
+            try:
+                ensure_model()
+            except AgentError as e:
+                log(f"[followup] LLM not available ({e}): rule-based summary only")
+                use_llm = False
+        pending = list(answers) if answers is not None else None
+        for line in call.start():
+            print(f"agent: {line}", flush=True)
+        while not call.done:
+            if pending is not None:
+                if not pending:
+                    call.hang_up()
+                    break
+                text = pending.pop(0)
+                print(f"client> {text}", flush=True)
+            else:
+                try:
+                    text = input("client> ")
+                except EOFError:          # Ctrl-D = the client hangs up
+                    print()
+                    call.hang_up()
+                    break
+                if not sys.stdin.isatty():     # answers piped in: show them
+                    print(text, flush=True)
+            for line in call.hear(text):
+                print(f"agent: {line}", flush=True)
+        res = followup.summarize(call, use_llm=use_llm)
+        path = followup.save(res)
+    except AgentError as e:
+        return agentlib.fail(str(e))
+    print("\n" + followup.render(res))
+    print(f"[followup] summary saved to {path} (and {path.with_suffix('.json').name})")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Voice agent v3: FastAGI conversation server")
     parser.add_argument("--selftest", action="store_true", help="check Piper + Whisper and exit")
@@ -597,7 +643,18 @@ def main() -> int:
                         help="simulate a conversation with these caller phrases (no phone)")
     parser.add_argument("--lang", choices=LANGS, default="es",
                         help="language of --simulate: es (extension 800) or ro (801)")
+    parser.add_argument("--followup", metavar="CLIENT",
+                        help="follow-up pilot by text (Romanian script): CLIENT is a name or an id "
+                             "for the summary; type the client's answers")
+    parser.add_argument("--answers", nargs="+", metavar="ANSWER",
+                        help="with --followup: the client's answers instead of typing them")
+    parser.add_argument("--owner", help="with --followup: the distributor's name "
+                                        "(default: FOLLOWUP_OWNER_NAME)")
+    parser.add_argument("--no-llm", action="store_true",
+                        help="with --followup: rule-based summary only (no Ollama)")
     args = parser.parse_args()
+    if args.followup is not None:
+        return simulate_followup(args.followup, args.answers, args.owner, not args.no_llm)
     if args.selftest:
         return selftest()
     if args.simulate:

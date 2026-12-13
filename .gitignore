@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Follow-up pilot: summaries with real client data (never commit them)
+private/
