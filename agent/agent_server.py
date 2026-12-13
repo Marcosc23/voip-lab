@@ -85,7 +85,12 @@ RECORD_FORMAT = "wav16"
 FILLER_DELAY_S = 0.3       # no filler if the reply is ready within this time
 MAX_SILENT_TURNS = 2       # this many silent turns in a row -> goodbye
 MAX_TURNS = 20
-HISTORY_MESSAGES = 12      # user/assistant messages kept (plus the system prompt)
+# History (user/assistant messages after the system prompt). Ollama reuses the
+# cached prompt only while its beginning is unchanged, so the history is trimmed
+# in one go (HISTORY_MAX -> HISTORY_KEEP) instead of by one turn every turn:
+# trimming each turn made every LLM call re-read the whole history (2.5 s -> 9 s).
+HISTORY_MAX = 20
+HISTORY_KEEP = 10
 SILENCE_RMS = 200          # below this RMS (16-bit) a recording counts as silence
 
 # Fixed phrases per language, rendered once at startup (no LLM latency)
@@ -109,6 +114,15 @@ PROMPTS = {
 FILLERS = {
     "es": ["Mmm, déjame ver.", "Vale, un segundo.", "A ver...", "Mmm, vale."],
     "ro": ["Hmm, stai puțin.", "Bine, o secundă.", "Ia să vedem...", "Hmm, bine."],
+}
+# The LLM asking the caller to repeat. Such answers are not kept in the history:
+# a few of them in a row made the model answer everything with "nu am înțeles".
+# Matched on lowercase text without accents/diacritics.
+REPEAT_RE = {
+    "es": re.compile(r"\b(no (te )?(he|lo he) entendido|no te entiendo|no te he oido|"
+                     r"me lo (puedes )?repetir|(puedes|podrias) repetir|repitelo)\b"),
+    "ro": re.compile(r"\b(nu (te-)?am inteles|nu inteleg|nu te-am auzit|"
+                     r"(poti|ai putea) (sa )?(il |o )?repeti|repeta,? te rog)\b"),
 }
 # Matched on lowercase text without accents/diacritics
 GOODBYE_RE = {
@@ -183,10 +197,24 @@ def is_silent(wav_path: Path) -> bool:
     return rms < SILENCE_RMS
 
 
-def is_goodbye(text: str, lang: str = "es") -> bool:
+def plain_text(text: str) -> str:
+    """Lowercase, without accents/diacritics."""
     plain = unicodedata.normalize("NFD", text.lower())
-    plain = "".join(c for c in plain if unicodedata.category(c) != "Mn")  # no accents
-    return bool(GOODBYE_RE[lang].search(plain))
+    return "".join(c for c in plain if unicodedata.category(c) != "Mn")
+
+
+def is_goodbye(text: str, lang: str = "es") -> bool:
+    return bool(GOODBYE_RE[lang].search(plain_text(text)))
+
+
+def asks_to_repeat(text: str, lang: str = "es") -> bool:
+    return bool(REPEAT_RE[lang].search(plain_text(text)))
+
+
+def trim_history(messages: list[dict]) -> None:
+    """Keep the system prompt; cut the history in one go when it grows too long."""
+    if len(messages) - 1 > HISTORY_MAX:
+        messages[1:] = messages[1:][-HISTORY_KEEP:]
 
 
 def tts_to(text: str, dst: Path, lang: str = "es") -> None:
@@ -242,6 +270,18 @@ class AGI:
 
     def play(self, wav: Path) -> None:
         self.cmd(f'STREAM FILE {wav.with_suffix("")} ""')
+
+    def get_variable(self, name: str) -> str:
+        """GET VARIABLE: '200 result=1 (value)' -> 'value' ('' if not set)."""
+        self.wfile.write(f"GET VARIABLE {name}\n".encode())
+        self.wfile.flush()
+        line = self._readline()
+        while line == "HANGUP":
+            line = self._readline()
+        if line.startswith("511"):
+            raise Hangup()
+        m = re.search(r"result=1 \((.*)\)", line)
+        return m.group(1).strip("()") if m else ""
 
     def record(self, base: Path) -> Path:
         # "#" ends the turn too, offset 0, stop after N s of silence (counted from the start)
@@ -319,6 +359,8 @@ def conversation(agi: AGI) -> None:
     silent_turns, call_start, worker = 0, time.time(), None
     try:
         agi.cmd("ANSWER")
+        # g722 = wideband (good for Whisper); ulaw/alaw = 8 kHz phone audio
+        log(f"{tag} codec {agi.get_variable('CHANNEL(audionativeformat)') or '?'}")
         agi.play(prompts / "greeting.wav")
         for turn in range(1, MAX_TURNS + 1):
             t0 = time.time()
@@ -372,8 +414,12 @@ def conversation(agi: AGI) -> None:
                 messages.pop()
                 log(f"{tag}[turn {turn}] empty LLM answer ({worker.t_llm:.1f}s): asked to repeat")
                 continue
-            messages.append({"role": "assistant", "content": answer})
-            messages[1:] = messages[1:][-HISTORY_MESSAGES:]
+            if asks_to_repeat(answer, lang):
+                messages.pop()    # forget this exchange: see REPEAT_RE
+                log(f"{tag}[turn {turn}] (the LLM asked to repeat: not kept in the history)")
+            else:
+                messages.append({"role": "assistant", "content": answer})
+                trim_history(messages)
             log(f"{tag}[turn {turn}] reply: \"{answer}\" (llm {worker.t_llm:.1f}s, "
                 f"tts {worker.t_tts:.1f}s, {check_asterisk_wav(reply):.1f}s audio; "
                 f"filler {t_filler:.1f}s + wait {t_wait:.1f}s; "
@@ -529,7 +575,11 @@ def simulate(phrases: list[str], lang: str = "es") -> int:
                 t2 = time.time()
                 answer = llm_reply(messages)
                 t_llm = time.time() - t2
-                messages.append({"role": "assistant", "content": answer})
+                if asks_to_repeat(answer, lang):
+                    messages.pop()
+                else:
+                    messages.append({"role": "assistant", "content": answer})
+                    trim_history(messages)
                 t3 = time.time()
                 phone_audio(answer, Path(tmp, f"agent-{i}.wav"), lang)
                 t_tts = time.time() - t3

@@ -32,3 +32,6 @@ The owner runs it on a ThinkPad (Ubuntu, CPU only) with `sudo docker compose up 
 - A turn waits for the caller to start talking by re-recording while the recording is pure silence (`AGI.listen`, `SPEECH_WAIT_SECONDS`); do not count those as silent turns.
 - faster-whisper: `temperature=0.0` (no fallback) and a `max_new_tokens` cap, otherwise repetitive speech takes 12-35 s.
 - The agent records `wav16` (files end in `.wav16`; sox needs `-t wav`); PJSIP offers `g722` first (`codec_g722`, `codec_resample` in modules.conf).
+- History trimming must keep the prompt prefix stable (Ollama prompt cache): `trim_history` cuts HISTORY_MAX -> HISTORY_KEEP in one go, never one turn per turn.
+- LLM answers that only ask to repeat (`REPEAT_RE`) are not kept in the history (they snowball).
+- The agent logs the call codec with `GET VARIABLE CHANNEL(audionativeformat)` (needs `func_channel.so`).

@@ -205,9 +205,10 @@ sudo docker compose logs -f agent-server # watch the conversation
 Then call **`800`** from `1001` or `1002`. Every turn is logged (example; the times depend on your PC):
 
 ```
-[call 1797004864.0 from 1001][turn 1] heard: "¿Qué día es hoy?" (record 3.0s, stt 0.8s)
-[call 1797004864.0 from 1001][turn 1] reply: "Hoy es viernes, once de diciembre." (llm 2.9s, tts 0.3s, 2.3s audio; filler 1.2s + wait 2.0s; silence->filler 0.8s, silence->reply 4.0s)
-[call 1797004864.0 from 1001] caller said goodbye
+[call 1797004864.0 from 1001, es] codec g722
+[call 1797004864.0 from 1001, es][turn 1] heard: "¿Qué día es hoy?" (record 3.0s in 1 part(s), stt 0.8s)
+[call 1797004864.0 from 1001, es][turn 1] reply: "Hoy es viernes, once de diciembre." (llm 2.9s, tts 0.3s, 2.3s audio; filler 1.2s + wait 2.0s; silence->filler 0.8s, silence->reply 4.0s)
+[call 1797004864.0 from 1001, es] caller said goodbye
 ```
 
 Try the whole pipeline without a phone (Piper's voice plays the caller, converted to 8 kHz like a phone line):
@@ -286,13 +287,20 @@ Real problems found while testing the lab with Linphone on the same PC as Kamail
 
 Asterisk's `RECORD FILE ... s=1` counts the silence from the start of the recording, so a turn ended after 1 s if you had not started talking, and two of those hung up the call. Fixed: the agent restarts the recording while it only holds silence, up to `SPEECH_WAIT_SECONDS` (8 s). If background noise on your line stops that (the recording is not pure silence), the turn is still transcribed and Whisper's VAD drops the noise.
 
+### Voice agent: answers get slower after ~6 turns, or it keeps saying "nu am înțeles"
+
+- Ollama only reuses its cached prompt while the beginning of the conversation is unchanged. The history used to be trimmed by one turn every turn from turn 7 on, so each answer re-read the whole history (`llm` went from 2.5 s to 9 s). Now it grows up to 20 messages and is then cut to the last 10 in one go: one slower turn, then fast again.
+- Answers that only ask you to repeat ("Perdona, no te he entendido", "Nu am înțeles, poți să repeți?") are no longer kept in the history: a few of them made the model answer everything that way. The system prompt also tells the model to guess what you meant from an imperfect transcription, to accept facts you tell it, and not to invent facts it does not know.
+
 ### Voice agent: very slow answer (10-30 s) after a repetitive phrase ("Nu, nu, nu...")
 
 Whisper's default temperature fallback re-decoded repetitive text several times. Fixed with temperature 0, no fallback, and a token cap proportional to the length of the recording. `stt` in the log should stay at ~0.5 s (`base`) / ~1.5 s (`small`).
 
 ### Voice agent: Romanian is badly transcribed
 
-Check in `sudo docker compose logs asterisk` / the softphone that the call uses **G.722** (`core show channels verbose` → `g722`). If the softphone does not offer G.722, enable it in its codec settings. With G.711 the audio is 8 kHz and Whisper `small` makes more mistakes.
+The agent logs the codec of every call: `[call ... from 1001, ro] codec g722` is wideband; `ulaw` or `alaw` means 8 kHz audio, where Whisper `small` makes many more mistakes. In that case enable **G.722** in the softphone's audio codecs and move it to the top. (`sudo docker compose exec asterisk asterisk -rx "pjsip show channelstats"` also shows the codec, but only **while** a call is up; after the call it prints "No objects found".)
+
+If it is still not good enough with G.722, `WHISPER_MODEL_RO=medium` is more accurate but about 3x slower on CPU (rebuild: `sudo docker compose build agent-server`).
 
 1. **Registration fails (red icon) when the softphone runs on the same host.**
    Linphone also used port 5060, so Kamailio's `200 OK` went back to Kamailio itself and Linphone kept retransmitting `REGISTER`.
