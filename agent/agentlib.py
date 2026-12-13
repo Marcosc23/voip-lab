@@ -176,12 +176,13 @@ def ensure_model() -> None:
     raise AgentError(f"download of {OLLAMA_MODEL} ended without success")
 
 
-def chat(messages: list[dict], timeout: int = OLLAMA_TIMEOUT, max_tokens: int = 150) -> str:
+def chat(messages: list[dict], timeout: int = OLLAMA_TIMEOUT, max_tokens: int = 150,
+         json_format: bool = False) -> str:
     """One /api/chat request; returns the answer text.
 
     max_tokens (num_predict) caps the generation time. If the answer is cut by
     that cap, the unfinished last sentence is dropped so the TTS never stops
-    mid-sentence."""
+    mid-sentence. json_format asks Ollama for a JSON answer (not spoken)."""
     payload = {
         "model": OLLAMA_MODEL,
         "messages": messages,
@@ -189,11 +190,14 @@ def chat(messages: list[dict], timeout: int = OLLAMA_TIMEOUT, max_tokens: int = 
         "keep_alive": OLLAMA_KEEP_ALIVE,
         "options": {"temperature": 0.7, "num_predict": max_tokens, "num_ctx": 2048},
     }
+    if json_format:
+        payload["format"] = "json"
+        payload["options"]["temperature"] = 0.0
     try:
         with ollama_request("/api/chat", payload, timeout=timeout) as resp:
             body = json.load(resp)
             text = body.get("message", {}).get("content", "")
-            if body.get("done_reason") == "length":
+            if body.get("done_reason") == "length" and not json_format:
                 text = drop_unfinished_sentence(text)
             return text
     except (TimeoutError, socket.timeout):

@@ -33,7 +33,7 @@ RUN HF_HUB_OFFLINE=0 python -c "from faster_whisper import WhisperModel; \
  for m in {'$WHISPER_MODEL', '$WHISPER_MODEL_RO'}]"
 
 WORKDIR /app
-COPY agentlib.py call_me.py agent_server.py ./
+COPY agentlib.py call_me.py agent_server.py followup.py ./
 
 # Build-time checks: the voice produces 8 kHz mono WAV, and Whisper
 # understands that voice after the 8 kHz "phone line" conversion
