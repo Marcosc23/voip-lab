@@ -12,7 +12,7 @@ Guidance for Claude Code sessions working on this repository.
 
 ## Project
 
-Reproducible SIP lab in Docker (see README.md): Kamailio 5.6 (registrar/proxy, digest auth against MySQL 8) + Asterisk 20 (echo 600, IVR 700, voicemail *97, voice agent 800 Spanish / 801 Romanian) + voice agent (`agent/`: Piper TTS, faster-whisper STT, Ollama LLM, FastAGI server `agent_server.py`).
+Reproducible SIP lab in Docker (see README.md): Kamailio 5.6 (registrar/proxy, digest auth against MySQL 8) + Asterisk 20 (echo 600, IVR 700, voicemail *97, voice agent 800 Spanish / 801 Romanian, follow-up pilot 802 by voice) + voice agent (`agent/`: Piper TTS, faster-whisper STT, Ollama LLM, FastAGI server `agent_server.py`).
 The owner runs it on a ThinkPad (Ubuntu, CPU only) with `sudo docker compose up -d --build` and real softphones.
 
 ## Testing in the cloud session
@@ -20,10 +20,11 @@ The owner runs it on a ThinkPad (Ubuntu, CPU only) with `sudo docker compose up 
 - Docker is not available. Kamailio, Asterisk, MySQL, sox and SIPp can be installed with apt and run directly; validate configs with `kamailio -c -f kamailio/kamailio.cfg` (needs `KAMAILIO_DBURL`), `asterisk/check-config.sh`, `docker compose config -q`.
 - Use the cloud environment **voip-lab**: it allows Hugging Face, so Piper voices and Whisper models can be downloaded (`pip install piper-tts==1.3.0 faster-whisper==1.2.1` in a venv).
 - The Ollama registry is blocked: test the LLM part with a small fake server that implements `/api/tags`, `/api/pull` and `/api/chat`.
-- Quick agent checks: `python agent_server.py --selftest`, `python agent_server.py [--lang ro] --simulate "frase" ...`, `python call_me.py --selftest` (set `PIPER_DATA_DIR`, `WHISPER_DIR`, `ASTERISK_SPOOL`, `OLLAMA_URL`).
+- Quick agent checks: `python -m unittest test_followup test_followup_voice`, `python agent_server.py --selftest`, `python agent_server.py [--lang ro] --simulate "frase" ...`, `python call_me.py --selftest` (set `PIPER_DATA_DIR`, `WHISPER_DIR`, `ASTERISK_SPOOL`, `OLLAMA_URL`).
 
 ## Gotchas already solved (do not reintroduce)
 
+- Follow-up summaries of 802 go to the named volume `followups` (`/data/followups`), never to a host bind mount (Docker created `./private` as root).
 - Kamailio: no `listen` lines (so `myself` matches the host IPs); route to Asterisk with `$fs = ASTERISK_SOCKET`, not `force_send_socket()`.
 - Asterisk rewrites the SDP `c=` to 127.0.0.1; Kamailio fixes it with `subst_body` (MEDIA_FIX). The PJSIP transport must bind `0.0.0.0:5080`, otherwise RTP binds to loopback (no audio).
 - `modules.conf` uses `autoload=no` with an explicit module list: add the modules you need.

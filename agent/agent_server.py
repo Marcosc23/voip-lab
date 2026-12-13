@@ -2,7 +2,10 @@
 """voip-lab voice agent v3: turn-based phone conversation over FastAGI.
 
 Asterisk extensions 800 (Spanish) and 801 (Romanian) run
-AGI(agi://127.0.0.1:4573/conversation,<es|ro>). For each call:
+AGI(agi://127.0.0.1:4573/conversation,<es|ro>); extension 802 runs
+AGI(agi://127.0.0.1:4573/followup), the follow-up pilot by voice (followup.py:
+fixed Romanian script, no LLM in the call, summary saved when it ends). For each
+conversation call:
 
     greeting -> [ RECORD FILE wav16 (stops after 1 s of silence, max 15 s; while the
                   caller has not started talking it is restarted, up to ~8 s)
@@ -44,6 +47,11 @@ import agentlib
 from agentlib import (AGENT_NAME, OLLAMA_KEEP_ALIVE, OLLAMA_MODEL, WORK, AgentError, check_asterisk_wav, clean_for_speech,
                       conversation_system_prompt, ensure_model, give_to_asterisk, log,
                       to_asterisk_wav)
+
+# followup.py does "from agent_server import ...". When this file runs as a script
+# it is "__main__": register it as "agent_server" too, so that import reuses this
+# module (one Whisper cache, one set of settings) instead of loading a second copy.
+sys.modules.setdefault("agent_server", sys.modules[__name__])
 
 AGI_LISTEN = os.environ.get("AGI_LISTEN", "127.0.0.1:4573")
 # Whisper model per language: tiny|base|small. Romanian needs 'small': 'base'
@@ -135,6 +143,8 @@ GOODBYE_RE = {
 
 PROMPT_DIR = WORK / "prompts"
 CONV_DIR = WORK / "conv"
+FOLLOWUP_LANG = "ro"       # extension 802: the follow-up script is only in Romanian
+FOLLOWUP_MAX_TURNS = 15    # safety net: the script itself ends in fewer turns
 
 
 # --- Speech to text ----------------------------------------------------------
@@ -446,16 +456,128 @@ def conversation(agi: AGI) -> None:
         log(f"{tag} ended after {time.time() - call_start:.0f}s")
 
 
+# --- Follow-up pilot by voice (extension 802) ---------------------------------
+_followup_prompts: dict = {"owner": None, "files": {}}
+_followup_lock = threading.Lock()
+
+
+def followup_prompts() -> dict[str, Path]:
+    """Every fixed line of the follow-up script, rendered once with Piper:
+    {text of the line: WAV}. The lines never change during a call (only the
+    distributor's name goes in them), so no Piper runs while the client waits.
+    Raises AgentError if FOLLOWUP_OWNER_NAME is missing or the placeholder."""
+    import followup
+
+    full, first = followup.owner_names()
+    with _followup_lock:
+        if _followup_prompts["owner"] != full:
+            d = PROMPT_DIR / "followup"
+            d.mkdir(parents=True, exist_ok=True)
+            give_to_asterisk(d)
+            files = {}
+            for key, template in followup.SCRIPT.items():
+                wav = d / f"{key}.wav"
+                tts_to(template.format(full=full, first=first), wav, FOLLOWUP_LANG)
+                files[template.format(full=full, first=first)] = wav
+            _followup_prompts.update(owner=full, files=files)
+        return dict(_followup_prompts["files"])
+
+
+def followup_call(agi: AGI) -> None:
+    """Extension 802: the follow-up script (followup.FollowUp) driven by voice.
+    The client is identified by the caller ID (1001/1002 in the lab). Whatever
+    happens (completed, declined, silence, hang-up, error), the summary of what
+    was said is saved in followup.FOLLOWUP_DIR when the call ends."""
+    import followup
+
+    caller = re.sub(r"[^0-9A-Za-z._+-]", "", agi.env.get("agi_callerid", "")) or "unknown"
+    uid = re.sub(r"[^0-9A-Za-z._-]", "_", agi.env.get("agi_uniqueid", str(time.time())))
+    tag = f"[followup {uid} from {caller}]"
+    workdir = CONV_DIR / uid
+    call, call_start = None, time.time()
+    log(f"{tag} started")
+    try:
+        try:
+            prompts = followup_prompts()      # checks FOLLOWUP_OWNER_NAME first
+            call = followup.FollowUp(caller)
+        except AgentError as e:
+            # Missing/placeholder name: nothing is said with a wrong name, the
+            # caller hears the generic error and the call ends. 800/801 go on.
+            log(f"{tag} ERROR: extension 802 cannot run: {e}")
+            call = None
+            agi.play(PROMPT_DIR / FOLLOWUP_LANG / "error.wav")
+            agi.cmd("HANGUP")
+            return
+        workdir.mkdir(parents=True, exist_ok=True)
+        give_to_asterisk(workdir)
+
+        def say(lines: list[str]) -> None:
+            for line in lines:
+                wav = prompts.get(line)
+                if wav is None:       # not expected: every line is a SCRIPT phrase
+                    wav = workdir / f"line-{len(list(workdir.glob('line-*')))}.wav"
+                    tts_to(line, wav, FOLLOWUP_LANG)
+                log(f"{tag} agent: {line}")
+                agi.play(wav)
+
+        agi.cmd("ANSWER")
+        log(f"{tag} codec {agi.get_variable('CHANNEL(audionativeformat)') or '?'}")
+        say(call.start())
+        for turn in range(1, FOLLOWUP_MAX_TURNS + 1):
+            if call.done:
+                break
+            t0 = time.time()
+            rec, parts = agi.listen(workdir / f"client-{turn}")
+            t_rec = time.time() - t0
+            text, t_stt = "", 0.0
+            if rec is not None:
+                t1 = time.time()
+                text = transcribe(rec, FOLLOWUP_LANG)
+                t_stt = time.time() - t1
+            log(f"{tag}[turn {turn}] heard: \"{text}\" (record {t_rec:.1f}s in {parts} part(s), "
+                f"stt {t_stt:.1f}s)" if text else
+                f"{tag}[turn {turn}] silence (record {t_rec:.1f}s in {parts} part(s), stt {t_stt:.1f}s)")
+            say(call.hear(text))
+        if not call.done:
+            log(f"{tag} too many turns: ending the call")
+            call.hang_up()
+        agi.cmd("HANGUP")
+    except Hangup:
+        log(f"{tag} caller hung up")
+    except Exception as e:  # noqa: BLE001 - keep the server up, save what was said
+        log(f"{tag} ERROR: {type(e).__name__}: {e}")
+        try:
+            agi.play(PROMPT_DIR / FOLLOWUP_LANG / "error.wav")
+            agi.cmd("HANGUP")
+        except (Hangup, AgentError, OSError):
+            pass
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+        if call is not None:
+            if not call.done:
+                call.hang_up()          # outcome "hung_up": partial summary
+            try:
+                res = followup.summarize(call)
+                path = followup.save(res)
+                log(f"{tag} outcome {res['outcome']}, summary ({res['summary_source']}) saved to {path}")
+            except Exception as e:  # noqa: BLE001
+                log(f"{tag} ERROR: could not save the summary: {type(e).__name__}: {e}")
+        log(f"{tag} ended after {time.time() - call_start:.0f}s")
+
+
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         try:
             agi = AGI(self.rfile, self.wfile)
         except Hangup:
             return
-        if not agi.env.get("agi_network_script", "").startswith("conversation"):
-            log(f"unknown AGI script {agi.env.get('agi_network_script')!r}")
-            return
-        conversation(agi)
+        script = agi.env.get("agi_network_script", "")
+        if script.startswith("conversation"):
+            conversation(agi)
+        elif script.startswith("followup"):
+            followup_call(agi)
+        else:
+            log(f"unknown AGI script {script!r}")
 
 
 class Server(socketserver.ThreadingTCPServer):
@@ -516,9 +638,16 @@ def serve() -> int:
     log(f"[agent-server] {AGENT_NAME}: phrases rendered with Piper in {time.time() - t:.1f}s "
         f"(Whisper es={WHISPER_MODEL} ro={WHISPER_MODEL_RO}, LLM {OLLAMA_MODEL}, end of turn after "
         f"{RECORD_SILENCE_S}s of silence, waits up to {SPEECH_WAIT_S:.0f}s for the caller to start)")
+    try:
+        t = time.time()
+        followup_prompts()
+        log(f"[agent-server] follow-up pilot (802): script rendered with Piper in {time.time() - t:.1f}s")
+    except Exception as e:  # noqa: BLE001 - never stop 800/801 because of the pilot
+        log(f"[agent-server] WARNING: extension 802 (follow-up pilot) will refuse calls: {e}")
     server = Server((host, int(port)), Handler)
     threading.Thread(target=warm_up, daemon=True).start()
-    log(f"[agent-server] FastAGI listening on {AGI_LISTEN} (call 800 Spanish, 801 Romanian)")
+    log(f"[agent-server] FastAGI listening on {AGI_LISTEN} (call 800 Spanish, 801 Romanian, "
+        "802 follow-up pilot)")
     server.serve_forever()
     return 0
 
