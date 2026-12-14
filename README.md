@@ -4,6 +4,46 @@ Reproducible SIP lab in Docker: **Kamailio** as SIP registrar/proxy with digest 
 
 I work with VoIP platforms in production (Kamailio, Asterisk, IvozProvider, SBCs). This repo is where I rebuild that kind of platform from scratch, in public.
 
+## Demo
+
+| Extension | What it does |
+|-----------|--------------|
+| `600` | Echo test (you hear yourself) |
+| `700` | IVR (menu with DTMF options) |
+| `*97` | Voicemail (your own mailbox) |
+| `800` | Local AI voice agent, Spanish |
+| `801` | Local AI voice agent, Romanian |
+| `802` | Follow-up call pilot, Romanian (fixed script + saved summary) |
+
+```mermaid
+flowchart LR
+    phone["Softphone<br/>(1001 / 1002)"] -- "SIP REGISTER / INVITE" --> kam["Kamailio<br/>registrar / proxy<br/>digest auth"]
+    kam <--> db[("MySQL 8<br/>subscriber, location")]
+    kam -- "SIP" --> ast["Asterisk 20<br/>600 · 700 · *97"]
+    phone <-. "RTP" .-> ast
+    ast -- "FastAGI<br/>800 · 801 · 802" --> agent["agent-server<br/>faster-whisper (STT)<br/>Ollama (LLM)<br/>Piper (TTS)"]
+    agent -- "802 only" --> sum[("Follow-up summaries<br/>Markdown + JSON<br/>volume followups")]
+```
+
+**A call to `802`** (tested on 2026-12-14 with a real softphone; anonymized: the distributor's name is replaced by "Owner", the client is the caller's extension). The assistant's lines are the fixed phrases of the script; the client's lines are the answers given in that call:
+
+```
+Assistant: Bună ziua! Sunt asistentul virtual al doamnei Owner. Vă sun pentru apelul săptămânal de urmărire. Aveți două minute?
+Client:    Da, sigur.
+Assistant: Cum v-a mers săptămâna aceasta cu planul?
+Client:    Pot să iau shake-ul dacă am diabet?
+Assistant: Pentru întrebări de sănătate nu vă pot da sfaturi. Este o întrebare pentru Owner, i-o transmit eu.
+Assistant: Vă mai ajunge produsul sau aveți nevoie să comandați ceva?
+Client:    Nu, mulțumesc.
+Assistant: Doriți să vă sune Owner ca să discutați?
+Client:    Da.
+Assistant: Vă mulțumesc mult! Owner va primi un rezumat al discuției. O zi bună, la revedere!
+```
+
+The health question gets no advice: it is passed on to the distributor. After the call the summary is saved (Markdown + JSON in the `followups` volume) and the client is marked **DE SUNAT** (to call) because of the health question and because they asked for a call. Details: [Follow-up call pilot](#follow-up-call-pilot).
+
+> **GIF / screenshot:** a short recording of a call (`docs/demo.gif`) will be added here. It is not in the repo yet.
+
 ## Architecture (current)
 
 ```
