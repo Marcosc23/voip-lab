@@ -79,8 +79,8 @@ Phones register **only to Kamailio**. Asterisk never sees a `REGISTER`: it only 
 - **Media without rtpengine (yet):** Asterisk answers with `127.0.0.1` in its SDP; Kamailio rewrites it to the host IP the phone used, and RTP flows directly between the phone and Asterisk.
 - **Local AI on a live call:** faster-whisper (speech to text), Ollama (LLM) and Piper (text to speech) driven over FastAGI, in Spanish and Romanian, with G.722 wideband audio when the softphone supports it. No paid APIs and no keys; everything runs on CPU.
 - **Follow-up pilot (`802`):** a fixed 4-question script in Romanian; the LLM never talks to the client (it only, optionally, condenses the answers); a structured summary (Markdown + JSON) is saved after the call; no health advice by design (health questions are detected, deferred and flagged).
-- **Validation at build time:** `kamailio -c` checks the Kamailio config, `check-config.sh` starts Asterisk and checks modules, endpoint, dialplan and mailboxes, and the agent image runs its selftests (Piper audio valid for Asterisk; Piper speech at 8 kHz understood by Whisper, in Spanish and Romanian). Unit tests for the pilot run locally (`python3 -m unittest`).
-- **CI (GitHub Actions):** on every push and pull request to `main`, [`ci.yml`](.github/workflows/ci.yml) byte-compiles the agent scripts, runs the pilot unit tests (no Ollama, Piper or network needed) and validates `docker-compose.yml` with `docker compose config -q` using placeholder values. It does not build the images or start the stack; SIPp call scenarios are still on the roadmap (Phase 5).
+- **Validation at build time:** `kamailio -c` checks the Kamailio config, `check-config.sh` starts Asterisk and checks modules, endpoint, dialplan and mailboxes, and the agent image runs its selftests (Piper audio valid for Asterisk; Piper speech at 8 kHz understood by Whisper, in Spanish and Romanian). Unit tests for the pilot and for the pure helpers of the 800/801 agent run locally (`python3 -m unittest`).
+- **CI (GitHub Actions):** on every push and pull request to `main`, [`ci.yml`](.github/workflows/ci.yml) byte-compiles the agent scripts, runs the unit tests of the pilot and of the 800/801 agent helpers (no Ollama, Piper, Whisper or network needed) and validates `docker-compose.yml` with `docker compose config -q` using placeholder values. It does not build the images or start the stack; SIPp call scenarios are still on the roadmap (Phase 5).
 - **Real troubleshooting:** problems found with real softphones (Linphone, an iPhone) and their fixes are written down in [Troubleshooting](#troubleshooting).
 
 ## Architecture (target)
@@ -476,10 +476,10 @@ Options: `--answers "Da" "Bine" "Mai am" "Nu"` instead of typing; `--no-llm` for
 
 The text simulation run on the host (the command above, in `agent/`) writes to `private/followups/`. Run inside the container (`sudo docker compose exec agent-server python agent_server.py --followup Client-01`), it writes to the `followups` volume like `802`.
 
-Tests (no Ollama, no audio, no Asterisk; fictitious names only). `test_followup_voice` drives the real FastAGI server with a fake Asterisk on the socket (full call, no time, silence, hang-up mid-call, health question, missing/placeholder name with 800/801 still routed, phrases rendered once):
+Tests (no Ollama, no audio, no Asterisk; fictitious names only). `test_followup_voice` drives the real FastAGI server with a fake Asterisk on the socket (full call, no time, silence, hang-up mid-call, health question, missing/placeholder name with 800/801 still routed, phrases rendered once). `test_agent` covers the pure helpers of the 800/801 agent (speech cleanup, goodbye and repeat detection in Spanish and Romanian, history trimming, silence detection):
 
 ```bash
-cd agent && python3 -m unittest test_followup test_followup_voice -v
+cd agent && python3 -m unittest test_followup test_followup_voice test_agent -v
 ```
 
 ### What is missing for real calls
@@ -571,6 +571,7 @@ If it is still not good enough with G.722, `WHISPER_MODEL_RO=medium` is more acc
 │   ├── followup.py           # Follow-up call pilot: fixed Romanian script, limits, summary (--followup)
 │   ├── test_followup.py      # Tests of the follow-up pilot (python3 -m unittest test_followup)
 │   ├── test_followup_voice.py # Tests of 802 through the FastAGI server with a fake Asterisk
+│   ├── test_agent.py         # Tests of the 800/801 agent helpers (text cleanup, goodbye/repeat, history, silence)
 │   └── call_me.py            # Voice agent: call a user and say a message (v1) or an LLM-written one (v2)
 ├── asterisk/
 │   ├── Dockerfile            # Ubuntu 24.04 + Asterisk 20, config validated at build time

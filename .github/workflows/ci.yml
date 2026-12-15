@@ -21,10 +21,10 @@ jobs:
       # Syntax check of every agent script (no dependencies needed)
       - name: Byte-compile agent sources
         run: python3 -m compileall -q agent
-      # Follow-up pilot tests: no Ollama, no Piper, no network
+      # Pilot and conversational agent tests: no Ollama, no Piper, no Whisper, no network
       - name: Run unit tests
         working-directory: agent
-        run: python3 -m unittest -v test_followup test_followup_voice
+        run: python3 -m unittest -v test_followup test_followup_voice test_agent
 
   compose-config:
     name: docker-compose.yml validation
