@@ -80,7 +80,7 @@ Phones register **only to Kamailio**. Asterisk never sees a `REGISTER`: it only 
 - **Local AI on a live call:** faster-whisper (speech to text), Ollama (LLM) and Piper (text to speech) driven over FastAGI, in Spanish and Romanian, with G.722 wideband audio when the softphone supports it. No paid APIs and no keys; everything runs on CPU.
 - **Follow-up pilot (`802`):** a fixed 4-question script in Romanian; the LLM never talks to the client (it only, optionally, condenses the answers); a structured summary (Markdown + JSON) is saved after the call; no health advice by design (health questions are detected, deferred and flagged).
 - **Validation at build time:** `kamailio -c` checks the Kamailio config, `check-config.sh` starts Asterisk and checks modules, endpoint, dialplan and mailboxes, and the agent image runs its selftests (Piper audio valid for Asterisk; Piper speech at 8 kHz understood by Whisper, in Spanish and Romanian). Unit tests for the pilot and for the pure helpers of the 800/801 agent run locally (`python3 -m unittest`).
-- **CI (GitHub Actions):** on every push and pull request to `main`, [`ci.yml`](.github/workflows/ci.yml) byte-compiles the agent scripts, runs the unit tests of the pilot and of the 800/801 agent helpers (no Ollama, Piper, Whisper or network needed) and validates `docker-compose.yml` with `docker compose config -q` using placeholder values. It does not build the images or start the stack; SIPp call scenarios are still on the roadmap (Phase 5).
+- **CI (GitHub Actions):** on every push and pull request to `main`, [`ci.yml`](.github/workflows/ci.yml) byte-compiles the agent scripts, runs the unit tests of the pilot and of the 800/801 agent helpers (no Ollama, Piper, Whisper or network needed) and validates `docker-compose.yml` in both start modes (`docker compose config -q` and `docker compose --profile ai config -q`) using placeholder values. It does not build the images or start the stack; SIPp call scenarios are still on the roadmap (Phase 5).
 - **Real troubleshooting:** problems found with real softphones (Linphone, an iPhone) and their fixes are written down in [Troubleshooting](#troubleshooting).
 
 ## Architecture (target)
@@ -122,6 +122,8 @@ docker compose up -d --build
 docker compose logs -f kamailio
 ```
 
+This starts the **core** only. Add the AI stack with `--profile ai` (see [Start modes](#start-modes-core-or-full-ai)).
+
 On the first start MySQL creates the Kamailio tables (`version`, `subscriber`, `location`) and the SIP users `1001` and `1002` with the passwords from `.env` (scripts in `mysql/init/`). Kamailio waits until MySQL is healthy before starting.
 
 Then configure two softphones (Linphone, Zoiper, MicroSIP...) on the same network:
@@ -134,6 +136,19 @@ Then configure two softphones (Linphone, Zoiper, MicroSIP...) on the same networ
 | Transport| UDP 5060                      | UDP 5060                      |
 
 Call `1002` from `1001`. In the logs you will see the `REGISTER` and `INVITE` lines.
+
+### Start modes: core or full (AI)
+
+The AI services (`ollama` and `agent-server`) are in the Compose profile `ai`, so the lab can run without downloading or starting the AI stack.
+
+| Mode | Command | Services | Extensions that work |
+|------|---------|----------|----------------------|
+| Core | `docker compose up -d --build` | `mysql`, `kamailio`, `asterisk` | calls between `1001`/`1002`, voicemail on missed calls, `600`, `700`, `*97` |
+| Full (AI) | `docker compose --profile ai up -d --build` | core + `ollama` + `agent-server` | all of the above + `800`, `801`, `802` |
+
+> **Upgrading from an older version:** `docker compose up` used to start Ollama and the voice agent too. Now it starts only the core: if you use `800`/`801`/`802`, add `--profile ai` (also to `run`, `build`, `up` and `down` commands that involve the agent, as in the examples below). In core mode a call to `800`/`801`/`802` reaches Asterisk but finds no agent: you hear "sorry, you're having problems" (in English) and the call ends.
+
+The Ollama image is pinned to a fixed version (`ollama/ollama:0.40.22`) instead of `latest`.
 
 ### How authentication works (Phase 2)
 
@@ -153,8 +168,8 @@ scripts/set-sip-password.sh 1001 'new-password'
 Then update the password in the softphone. To start again from the values in `.env` instead, delete the database volume (this also deletes all registrations):
 
 ```bash
-docker compose down -v
-docker compose up -d
+docker compose --profile ai down -v   # --profile ai also removes the AI containers
+docker compose up -d                  # add --profile ai for the full stack
 ```
 
 ## Services on Asterisk (Phase 4)
@@ -205,10 +220,10 @@ sudo sngrep port 5060
 "It calls you and says a message." Fully local: [Piper](https://github.com/OHF-Voice/piper1-gpl) TTS with a Spanish (es_ES) voice, no paid APIs, no keys.
 
 ```bash
-sudo docker compose run --rm agent python call_me.py 1002 "Hola Marcos, son las cinco y cuarto. Recuerda ir al gimnasio."
+sudo docker compose --profile ai run --rm agent python call_me.py 1002 "Hola Marcos, son las cinco y cuarto. Recuerda ir al gimnasio."
 ```
 
-The phone `1002` must be registered. It rings with caller ID **Agente de voz (500)**; when you answer you hear the message and the call hangs up. The first run builds the agent image and downloads the Piper voice (`es_ES-davefx-medium`, about 60 MB, from Hugging Face).
+The agent needs the `ai` profile (it depends on Ollama), hence `--profile ai`. The phone `1002` must be registered. It rings with caller ID **Agente de voz (500)**; when you answer you hear the message and the call hangs up. The first run builds the agent image and downloads the Piper voice (`es_ES-davefx-medium`, about 60 MB, from Hugging Face).
 
 How it works:
 
@@ -224,14 +239,14 @@ How it works:
 | `2` | Not answered: not registered, busy or no answer in 30 s (agent calls never go to voicemail) |
 | `1` | Error (e.g. no result from Asterisk) |
 
-Options, as environment variables with `-e` (e.g. `docker compose run --rm -e AGENT_RING_SECONDS=45 agent python call_me.py ...`): `AGENT_CALLER_ID` (default `"Agente de voz" <500>`), `AGENT_RING_SECONDS` (default `30`). Another Piper voice: build with `docker compose build --build-arg PIPER_VOICE=es_ES-sharvard-medium agent`. Check the image without calling anyone: `sudo docker compose run --rm agent python call_me.py --selftest`.
+Options, as environment variables with `-e` (e.g. `docker compose --profile ai run --rm -e AGENT_RING_SECONDS=45 agent python call_me.py ...`): `AGENT_CALLER_ID` (default `"Agente de voz" <500>`), `AGENT_RING_SECONDS` (default `30`). Another Piper voice: build with `docker compose --profile ai build --build-arg PIPER_VOICE=es_ES-sharvard-medium agent`. Check the image without calling anyone: `sudo docker compose --profile ai run --rm agent python call_me.py --selftest`.
 
 ## Voice agent v2
 
 The message is written by a **local LLM** (Ollama, CPU only) from an instruction. Still no paid APIs and no keys.
 
 ```bash
-sudo docker compose run --rm agent python call_me.py 1002 --prompt "Recuérdale a Marcos que hoy le toca gimnasio, con tono motivador"
+sudo docker compose --profile ai run --rm agent python call_me.py 1002 --prompt "Recuérdale a Marcos que hoy le toca gimnasio, con tono motivador"
 ```
 
 ```
@@ -254,7 +269,7 @@ How it works: `call_me.py` sends the instruction to Ollama (`/api/chat`) with a 
 
 - **First use:** if the model is not in Ollama yet, the agent asks Ollama to download it and shows the progress (only once; it stays in the `ollama-models` volume).
 - **Speed (estimate):** on a laptop CPU a message takes roughly 10-30 s; the first request after a while also loads the model into RAM. The model stays loaded for 10 minutes after each use.
-- **Timeout:** if Ollama does not answer in `OLLAMA_TIMEOUT` seconds (default `120`) the agent stops with a clear error and calls nobody. Ollama not running → error too (`docker compose up -d ollama`).
+- **Timeout:** if Ollama does not answer in `OLLAMA_TIMEOUT` seconds (default `120`) the agent stops with a clear error and calls nobody. Ollama not running → error too (`docker compose --profile ai up -d ollama`).
 - **Another model:** set `OLLAMA_MODEL` in `.env` (e.g. `qwen2.5:3b`, `llama3.2:3b`).
 - **Try without calling:** add `--dry-run` to only generate the text and the audio.
 - **Ollama network:** published only on `127.0.0.1:11434` (host) and on the private `llm` network shared with the agent. Test it from the host: `curl http://127.0.0.1:11434/api/tags`.
@@ -273,7 +288,7 @@ you speak ──► Asterisk Record() ──► faster-whisper ──► Ollama 
                                                            phrase plays meanwhile)
 ```
 
-- Extension `800` (Spanish) and `801` (Romanian) run `AGI(agi://127.0.0.1:4573/conversation,<es|ro>)`. The **`agent-server`** service (same image as the agent, started by `docker compose up`) is a FastAGI server in Python that drives the call.
+- Extension `800` (Spanish) and `801` (Romanian) run `AGI(agi://127.0.0.1:4573/conversation,<es|ro>)`. The **`agent-server`** service (same image as the agent, started by `docker compose --profile ai up`) is a FastAGI server in Python that drives the call.
 - Greeting → you talk → the agent answers → you talk... The call ends when you say **"adiós"** (or "hasta luego", "chao", "eso es todo"...), after **2 silent turns** in a row ("¿Sigues ahí?" after the first one) or when you hang up. Press `#` to end your turn without waiting for the silence.
 - The agent is called **Nora** (`AGENT_NAME` in `.env`): it says so in the greeting and the system prompt.
 - The system prompt includes **today's date, weekday and time** (`TZ` in `.env`) and asks for very short, natural Spanish answers without emojis or markdown. The v2 `--prompt` mode uses the date and time too.
@@ -285,7 +300,7 @@ you speak ──► Asterisk Record() ──► faster-whisper ──► Ollama 
 ### Usage
 
 ```bash
-sudo docker compose up -d --build        # first build downloads Whisper (base ~150 MB + small ~500 MB) and 2 Piper voices
+sudo docker compose --profile ai up -d --build   # first build downloads Whisper (base ~150 MB + small ~500 MB) and 2 Piper voices
 sudo docker compose logs -f agent-server # watch the conversation
 ```
 
@@ -345,7 +360,7 @@ Expected now, from the end of your phrase: filler after **~1 s of silence + ~1 s
 |----------|---------|--------------|
 | `OLLAMA_MODEL` | `gemma3:4b` | LLM. **Faster alternatives:** `qwen2.5:1.5b` (~1 GB, about 2-3x faster, simpler Spanish) or `llama3.2:3b` (~2 GB, in between). Downloaded on first use. |
 | `OLLAMA_KEEP_ALIVE` | `-1` | how long Ollama keeps the model in RAM (`-1` = always; e.g. `30m` to free RAM) |
-| `WHISPER_MODEL` | `base` | Whisper for Spanish (800): `tiny`, `base` or `small` (more accurate, ~2x slower). Baked into the image: run `sudo docker compose build agent-server` after changing it. |
+| `WHISPER_MODEL` | `base` | Whisper for Spanish (800): `tiny`, `base` or `small` (more accurate, ~2x slower). Baked into the image: run `sudo docker compose --profile ai build agent-server` after changing it. |
 | `WHISPER_MODEL_RO` | `small` | Whisper for Romanian (801); same rules. `base` is not good enough for Romanian. |
 | `AGENT_NAME` | `Nora` | the agent's name |
 | `RECORD_SILENCE_SECONDS` | `1` | seconds of silence that end your turn (whole seconds) |
@@ -354,7 +369,7 @@ Expected now, from the end of your phrase: filler after **~1 s of silence + ~1 s
 | `WHISPER_PROMPT_RO` | a short Romanian phrase | Whisper initial prompt for Romanian (`WHISPER_PROMPT` for Spanish, empty by default) |
 | `FOLLOWUP_OWNER_NAME` | (none) | follow-up pilot: the distributor's full name (required for extension `802` and `--followup`); see [Follow-up call pilot](#follow-up-call-pilot) |
 
-After changing `.env`: `sudo docker compose up -d agent-server`. RAM: Whisper `base` ~300 MB plus Ollama ~4-5 GB with `gemma3:4b` (~1.5 GB with `qwen2.5:1.5b`), kept loaded all the time.
+After changing `.env`: `sudo docker compose --profile ai up -d agent-server`. RAM: Whisper `base` ~300 MB plus Ollama ~4-5 GB with `gemma3:4b` (~1.5 GB with `qwen2.5:1.5b`), kept loaded all the time.
 
 ## Follow-up call pilot
 
@@ -394,11 +409,11 @@ The "client" is your **caller ID**: calling from `1001` writes a summary for cli
 2. Rebuild and start (Kamailio, Asterisk and `agent-server` changed):
 
    ```bash
-   sudo docker compose up -d --build
+   sudo docker compose --profile ai up -d --build
    sudo docker compose logs agent-server | grep -E "802|follow-up"
    ```
 
-   You should see `follow-up pilot (802): script rendered with Piper in ...s` and `FastAGI listening on 127.0.0.1:4573 (call 800 Spanish, 801 Romanian, 802 follow-up pilot)`. If you see `WARNING: extension 802 (follow-up pilot) will refuse calls: FOLLOWUP_OWNER_NAME ...`, fix `.env` and run `sudo docker compose up -d agent-server`.
+   You should see `follow-up pilot (802): script rendered with Piper in ...s` and `FastAGI listening on 127.0.0.1:4573 (call 800 Spanish, 801 Romanian, 802 follow-up pilot)`. If you see `WARNING: extension 802 (follow-up pilot) will refuse calls: FOLLOWUP_OWNER_NAME ...`, fix `.env` and run `sudo docker compose --profile ai up -d agent-server`.
 
 3. Watch the call live in a second terminal: `sudo docker compose logs -f agent-server`
 
@@ -435,7 +450,7 @@ The "client" is your **caller ID**: calling from `1001` writes a summary for cli
    sudo docker compose exec -T agent-server sh -c 'cat "$(ls -t /data/followups/*.md | head -1)"' > ~/followup-last.md
    ```
 
-   Files are named `<date>_<time>_<caller>.md` (e.g. `2026-12-13_2338_1001.md`, then `-2`, `-3`... within the same minute). They survive `docker compose up -d --build` and restarts; **`docker compose down -v` deletes them** (with the other volumes).
+   Files are named `<date>_<time>_<caller>.md` (e.g. `2026-12-13_2338_1001.md`, then `-2`, `-3`... within the same minute). They survive `docker compose up -d --build` and restarts; **`docker compose --profile ai down -v` deletes them** (with the other volumes).
 
 If `FOLLOWUP_OWNER_NAME` is missing or still `"First Last"`, a call to `802` plays the generic Romanian error ("Îmi pare rău, acum nu pot să răspund...") and hangs up, the log says `ERROR: extension 802 cannot run: FOLLOWUP_OWNER_NAME ...`, no summary is written, and `800`/`801` keep working.
 
@@ -500,7 +515,7 @@ This is still a **LAN lab**: run it only on a local network, never on a public I
 - No TLS: SIP signalling and digest challenges travel in clear text.
 - MySQL listens only on `127.0.0.1:3306` of the host. Because of host networking, port 3306 must be free on the host.
 - Asterisk SIP listens on `0.0.0.0:5080` (needed for RTP, see Troubleshooting) but only accepts Kamailio: the PJSIP `identify` matches `127.0.0.1`, anything else gets `401`. Kamailio trusts anything coming from `127.0.0.1:5080`, so do not run a softphone on that port on the host (use `5070`, see Troubleshooting).
-- Host ports used: 5060 (Kamailio), 5080 (Asterisk), 3306 (MySQL, loopback), 4573 (agent-server FastAGI, loopback), 11434 (Ollama, loopback), 10000-10999/udp (Asterisk RTP).
+- Host ports used: 5060 (Kamailio), 5080 (Asterisk), 3306 (MySQL, loopback), 4573 (agent-server FastAGI, loopback, `ai` profile only), 11434 (Ollama, loopback, `ai` profile only), 10000-10999/udp (Asterisk RTP).
 - Never commit `.env` (it is in `.gitignore`).
 
 ## Troubleshooting
@@ -524,7 +539,7 @@ Whisper's default temperature fallback re-decoded repetitive text several times.
 
 The name is kept out of the repo on purpose, and the example value `"First Last"` is refused so the assistant never introduces itself with it.
 
-- **Extension 802** (you hear "Îmi pare rău, acum nu pot să răspund..." and the call ends; the log says `ERROR: extension 802 cannot run`): set `FOLLOWUP_OWNER_NAME` in `.env`, then `sudo docker compose up -d agent-server` (it is read when the container starts; `--owner` does not apply to 802).
+- **Extension 802** (you hear "Îmi pare rău, acum nu pot să răspund..." and the call ends; the log says `ERROR: extension 802 cannot run`): set `FOLLOWUP_OWNER_NAME` in `.env`, then `sudo docker compose --profile ai up -d agent-server` (it is read when the container starts; `--owner` does not apply to 802).
 - **Text simulation**: export the distributor's real name before running `agent_server.py --followup` (e.g. `export FOLLOWUP_OWNER_NAME="Ana Pop"`, a fictitious example), or pass `--owner "Ana Pop"`.
 
 ### Follow-up pilot: no summary after a call to 802
@@ -535,7 +550,7 @@ Look for the `[followup ...]` lines in `sudo docker compose logs agent-server`: 
 
 The agent logs the codec of every call: `[call ... from 1001, ro] codec g722` is wideband; `ulaw` or `alaw` means 8 kHz audio, where Whisper `small` makes many more mistakes. In that case enable **G.722** in the softphone's audio codecs and move it to the top. (`sudo docker compose exec asterisk asterisk -rx "pjsip show channelstats"` also shows the codec, but only **while** a call is up; after the call it prints "No objects found".)
 
-If it is still not good enough with G.722, `WHISPER_MODEL_RO=medium` is more accurate but about 3x slower on CPU (rebuild: `sudo docker compose build agent-server`).
+If it is still not good enough with G.722, `WHISPER_MODEL_RO=medium` is more accurate but about 3x slower on CPU (rebuild: `sudo docker compose --profile ai build agent-server`).
 
 1. **Registration fails (red icon) when the softphone runs on the same host.**
    Linphone also used port 5060, so Kamailio's `200 OK` went back to Kamailio itself and Linphone kept retransmitting `REGISTER`.
@@ -563,7 +578,7 @@ If it is still not good enough with G.722, `WHISPER_MODEL_RO=medium` is more acc
 .
 ├── .env.example              # Copy to .env: MySQL credentials, SIP test passwords, timezone, pilot name
 ├── private/                  # git-ignored: follow-up summaries of the local text simulation (802 uses the "followups" volume)
-├── docker-compose.yml        # MySQL 8 + Kamailio + Asterisk (host networking) + Ollama + agent-server + agent (on demand)
+├── docker-compose.yml        # Core: MySQL 8 + Kamailio + Asterisk (host networking); profile "ai": Ollama + agent-server; agent (on demand)
 ├── agent/
 │   ├── Dockerfile            # Python + Piper + faster-whisper + models, checked at build time
 │   ├── agentlib.py           # Shared: Ollama client, prompts with date/time, Piper, sox, spool
