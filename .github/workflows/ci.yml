@@ -41,4 +41,7 @@ jobs:
           MYSQL_PASSWORD: ci-dummy-kamailio
           SIP_PASSWORD_1001: ci-dummy-1001
           SIP_PASSWORD_1002: ci-dummy-1002
-        run: docker compose config -q
+        # Core only (mysql, kamailio, asterisk) and full stack with the "ai" profile
+        run: |
+          docker compose config -q
+          docker compose --profile ai config -q
