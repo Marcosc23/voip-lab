@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  agent-tests:
+    name: Agent unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Syntax check of every agent script (no dependencies needed)
+      - name: Byte-compile agent sources
+        run: python3 -m compileall -q agent
+      # Follow-up pilot tests: no Ollama, no Piper, no network
+      - name: Run unit tests
+        working-directory: agent
+        run: python3 -m unittest -v test_followup test_followup_voice
+
+  compose-config:
+    name: docker-compose.yml validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Placeholder values (same kind as .env.example), not real secrets.
+      # Only parses and interpolates the file: no images are built or pulled.
+      - name: docker compose config
+        env:
+          MYSQL_ROOT_PASSWORD: ci-dummy-root
+          MYSQL_DATABASE: kamailio
+          MYSQL_USER: kamailio
+          MYSQL_PASSWORD: ci-dummy-kamailio
+          SIP_PASSWORD_1001: ci-dummy-1001
+          SIP_PASSWORD_1002: ci-dummy-1002
+        run: docker compose config -q

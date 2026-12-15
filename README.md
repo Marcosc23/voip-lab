@@ -1,5 +1,7 @@
 # voip-lab
 
+[![CI](https://github.com/Marcosc23/voip-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/Marcosc23/voip-lab/actions/workflows/ci.yml)
+
 Reproducible SIP lab in Docker: **Kamailio** as SIP registrar/proxy with digest authentication against **MySQL**, **Asterisk** behind it (echo test, IVR, voicemail), a **local AI voice agent** that talks on the phone in Spanish (`800`) and Romanian (`801`), and a **Romanian follow-up call pilot** (`802`) that runs a fixed script and writes a structured summary.
 
 I work with VoIP platforms in production (Kamailio, Asterisk, IvozProvider, SBCs). This repo is where I rebuild that kind of platform from scratch, in public.
@@ -77,7 +79,8 @@ Phones register **only to Kamailio**. Asterisk never sees a `REGISTER`: it only 
 - **Media without rtpengine (yet):** Asterisk answers with `127.0.0.1` in its SDP; Kamailio rewrites it to the host IP the phone used, and RTP flows directly between the phone and Asterisk.
 - **Local AI on a live call:** faster-whisper (speech to text), Ollama (LLM) and Piper (text to speech) driven over FastAGI, in Spanish and Romanian, with G.722 wideband audio when the softphone supports it. No paid APIs and no keys; everything runs on CPU.
 - **Follow-up pilot (`802`):** a fixed 4-question script in Romanian; the LLM never talks to the client (it only, optionally, condenses the answers); a structured summary (Markdown + JSON) is saved after the call; no health advice by design (health questions are detected, deferred and flagged).
-- **Validation at build time:** `kamailio -c` checks the Kamailio config, `check-config.sh` starts Asterisk and checks modules, endpoint, dialplan and mailboxes, and the agent image runs its selftests (Piper audio valid for Asterisk; Piper speech at 8 kHz understood by Whisper, in Spanish and Romanian). Unit tests for the pilot run locally (`python3 -m unittest`); they are not in CI yet.
+- **Validation at build time:** `kamailio -c` checks the Kamailio config, `check-config.sh` starts Asterisk and checks modules, endpoint, dialplan and mailboxes, and the agent image runs its selftests (Piper audio valid for Asterisk; Piper speech at 8 kHz understood by Whisper, in Spanish and Romanian). Unit tests for the pilot run locally (`python3 -m unittest`).
+- **CI (GitHub Actions):** on every push and pull request to `main`, [`ci.yml`](.github/workflows/ci.yml) byte-compiles the agent scripts, runs the pilot unit tests (no Ollama, Piper or network needed) and validates `docker-compose.yml` with `docker compose config -q` using placeholder values. It does not build the images or start the stack; SIPp call scenarios are still on the roadmap (Phase 5).
 - **Real troubleshooting:** problems found with real softphones (Linphone, an iPhone) and their fixes are written down in [Troubleshooting](#troubleshooting).
 
 ## Architecture (target)
